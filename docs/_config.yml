@@ -1,0 +1,4 @@
+# GitHub Pages: Settings → Pages → Deploy from a branch → /docs. The guide and the architecture page are rendered from Markdown.
+title: Traffic Inspector
+description: See, search and change the network traffic of your Mac's apps, phones and simulators.
+theme: jekyll-theme-primer

@@ -1,0 +1,11 @@
+# Build output and the generated project (make gen makes it from project.yml)
+TrafficInspector.xcodeproj/
+build/
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+# Logs and local state
+*.log
+.DS_Store

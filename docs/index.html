@@ -1,0 +1,217 @@
+---
+layout: null
+---
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Traffic Inspector for macOS</title>
+<meta name="description" content="{{ site.description }}">
+<meta property="og:title" content="Traffic Inspector for macOS">
+<meta property="og:description" content="{{ site.description }}">
+<meta property="og:image" content="{{ '/images/main-window.png' | absolute_url }}">
+<link rel="icon" type="image/svg+xml" href="icon.svg">
+<style>
+:root {
+  color-scheme: light dark;
+  --navy: #0d1733; --deep: #0a1230; --mist: #a9bbdc;
+  --up: #22c7f2; --down: #ffa53f;
+  --ground: #f5f7fb; --text: #14203f; --soft: #51607f; --line: #d5dcea; --panel: #fff; --link: #1b55c4;
+  --up-text: #04708f; --down-text: #a04c00;
+  --round: ui-rounded, "SF Pro Rounded", system-ui, sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --ground: #0f1833; --text: #e8edf8; --soft: #a7b4d0; --line: #2a3760; --panel: #0a1230; --link: #8fc1ff; --up-text: #5fd9f7; --down-text: #ffb866; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--ground); color: var(--text); font: 17px/1.6 system-ui, -apple-system, sans-serif; }
+.wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+a { color: var(--link); text-underline-offset: 3px; }
+:focus-visible { outline: 3px solid var(--up); outline-offset: 3px; border-radius: 4px; }
+h1, h2 { font-family: var(--round); line-height: 1.12; letter-spacing: -.015em; text-wrap: balance; margin: 0; }
+h2 { font-size: clamp(1.7rem, 3.4vw, 2.4rem); font-weight: 700; }
+code, pre { font-family: var(--mono); }
+
+header { background: linear-gradient(#20397a, var(--navy)); color: #fff; padding-bottom: 150px; }
+nav { display: flex; align-items: center; gap: 24px; padding: 18px 0; }
+nav b { display: flex; align-items: center; gap: 10px; margin-right: auto; font-family: var(--round); }
+nav img { width: 36px; height: 36px; }
+nav a { color: #dbe5fa; text-decoration: none; }
+nav a:hover { text-decoration: underline; }
+h1 { font-size: clamp(2.4rem, 6vw, 4.2rem); font-weight: 750; max-width: 15ch; margin-top: 48px; }
+.lead { color: #cfdbf5; font-size: 1.2rem; max-width: 56ch; margin: 20px 0 28px; }
+.actions { display: flex; flex-wrap: wrap; gap: 12px; }
+.button { padding: 11px 20px; border-radius: 12px; background: #fff; color: var(--navy); font-weight: 600; text-decoration: none; }
+.button.quiet { background: none; color: #fff; box-shadow: inset 0 0 0 1.5px #7f95c8; }
+
+.wire { --x: 43%; --y: 42%; --r: clamp(78px, 13vw, 150px); --pad: clamp(14px, 3vw, 32px); container-type: inline-size; position: relative; margin-top: 52px; border-radius: 18px; background: var(--deep); overflow: hidden; touch-action: pan-y; }
+.wire pre { margin: 0; padding: var(--pad); font-size: calc((100cqw - 2 * var(--pad)) / 36.4); line-height: 1.7; white-space: pre; }
+.cipher { color: #46598c; }
+.clear { position: absolute; inset: 0; background: #14265a; clip-path: circle(var(--r) at var(--x) var(--y)); }
+.clear .up { color: #6fe3f6; } .clear .down { color: #ffbf66; }
+.clear mark { background: #ffe9a8; color: #1c1500; border-radius: 3px; }
+.rim { position: absolute; left: var(--x); top: var(--y); width: calc(var(--r) * 2); height: calc(var(--r) * 2); transform: translate(-50%, -50%); border-radius: 50%; border: 7px solid #dfe7f6; box-shadow: 0 10px 30px #0008; pointer-events: none; }
+.hint { color: var(--mist); font-size: .95rem; margin: 12px 0 0; }
+
+.shot { display: block; width: 100%; height: auto; border-radius: 14px; box-shadow: 0 1px 0 #fff3 inset, 0 24px 60px #0d173355; }
+.first { margin-top: -110px; }
+section { padding: 84px 0 0; }
+section > p, .intro { color: var(--soft); max-width: 62ch; margin: 14px 0 0; font-size: 1.08rem; }
+.rows { margin: 32px 0 0; border-top: 1px solid var(--line); }
+.rows div { display: grid; grid-template-columns: 15rem 1fr; gap: 6px 32px; padding: 18px 0; border-bottom: 1px solid var(--line); }
+.rows dt { font-weight: 650; }
+.rows dd { margin: 0; color: var(--soft); max-width: 66ch; }
+.find { margin: 28px 0 0; padding: 20px 24px; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; overflow-x: auto; font-size: .95rem; line-height: 1.9; }
+.find i { font-style: normal; color: var(--soft); }
+.find b { font-weight: 600; color: var(--up-text); }
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 48px; }
+ol, ul { padding-left: 1.3em; } li { margin: 8px 0; }
+.start pre { margin: 20px 0; padding: 18px 22px; background: var(--deep); color: #dfe9ff; border-radius: 14px; overflow-x: auto; font-size: .95rem; }
+.said { font-family: var(--round); font-size: clamp(1.25rem, 2.6vw, 1.7rem); line-height: 1.4; color: var(--down-text); max-width: 34ch; margin: 28px 0 0; }
+footer { margin-top: 96px; padding: 28px 0 44px; border-top: 1px solid var(--line); color: var(--soft); font-size: .95rem; }
+footer .wrap { display: flex; flex-wrap: wrap; gap: 8px 24px; } footer span { margin-right: auto; }
+@media (max-width: 720px) {
+  nav { gap: 16px; font-size: .95rem; } nav b span { display: none; } h1 { margin-top: 24px; }
+  .rim { border-width: 5px; }
+  .rows div, .pair { grid-template-columns: 1fr; } .pair { gap: 0; } section { padding-top: 60px; }
+}
+</style>
+</head>
+<body>
+<header>
+<div class="wrap">
+<nav aria-label="Main"><b><img src="icon.svg" alt=""><span>Traffic Inspector</span></b><a href="GUIDE.html">User guide</a><a href="ARCHITECTURE.html">Architecture</a><a href="{{ site.github.repository_url }}">GitHub</a></nav>
+<h1>See what your apps really send</h1>
+<p class="lead">Traffic Inspector decrypts the connections of the Mac apps, phones and simulators you choose. Search them, and hold or change any message on the way.</p>
+<div class="actions"><a class="button" href="#start">Build it</a><a class="button quiet" href="GUIDE.html">Read the guide</a></div>
+<div class="wire" id="wire" role="img" aria-label="Encrypted traffic. Under a lens it becomes readable: an order sent to a server with a token of ann@example.com, and an answer with status 200 that holds the error: coupon has expired.">
+<pre class="cipher" aria-hidden="true">WKbuDE5mGZqD/jPCFdcERFndD5pHQttqDpqbDQCn7JUcKmHpVn5wMGqptNZG
+nyEpDsPhwmd2Wfq=fZVR3Mx2RFpVkh9XzeUrEHjcL1XK=hcCvE1np395WXxY
+rhq4fE6FTgxvEDzxVupw5eUya9vYBfYLsHhDP2UJ0Rbb/8hFLebnT9J5d8nT
+ycYw9aQKFMKQvQAh6qMSUAKcmZspWJx7jsuw0Df+828w4nbbbbGgtbDNEPeL
+HXrDGApKmGZsBE8PsaKtSYrZgHH7hfggVFKG0X0Sg6xLkBPkZKxm/B1kVu8F
+x7SkZ/LY2Qmm2jXtQs4317N4R5b04QNkhYzBB3TgSNxrYe4=zYZFQGQgNXPg
+s+s6Ag/uY4uF6vH/a3y1Ng9Md3tXF4zbfb0FzLLJBKq+f4uKs5rgv=YKnnJB
+A4zuGk0=Jd8N58PBSPUjR1qWSmc6JD/0Y+fvq5+kc5/9jJmKkjB8e2MrA24K
+MKgszHnDWwkkng32G9nDRNTC2GjenB1+/EeWsjrjNxTejm4gjRxk99=S=n+N</pre>
+<pre class="clear" aria-hidden="true"><span class="up">POST /v1/orders HTTP/2                                      </span>
+<span class="up">host: api.example.com                                       </span>
+<span class="up">authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOi…      </span>
+<span class="up">  └ token: { sub: <mark>ann@example.com</mark>, exp: in 4 minutes }      </span>
+<span class="up">{ &quot;item&quot;: 144, &quot;quantity&quot;: 4, &quot;coupon&quot;: &quot;WINTER&quot; }          </span>
+                                                            
+<span class="down">HTTP/2 200 · 86 ms · application/json                       </span>
+<span class="down">{ &quot;order&quot;: 9071, &quot;total&quot;: 51.25, &quot;currency&quot;: &quot;EUR&quot; }        </span>
+<span class="down">{ &quot;errors&quot;: [ { &quot;message&quot;: &quot;coupon has expired&quot; } ] }       </span></pre>
+<div class="rim"></div>
+</div>
+<p class="hint">Move the lens over the stream. Requests are blue, answers are amber.</p>
+</div>
+</header>
+
+<main class="wrap">
+<img class="shot first" src="images/main-window.png" width="2000" height="1206" alt="The main window: a list of decrypted requests, and the content of a JWT found in one of them">
+
+<section>
+<h2>Capture the apps you choose, and no others</h2>
+<p>Everything else on your Mac goes straight to the network and is never decrypted.</p>
+<dl class="rows">
+<div><dt>Without proxy settings</dt><dd>A system extension takes every TCP connection of the chosen apps, mail included.</dd></div>
+<div><dt>Through a proxy</dt><dd>The Mac’s proxy setting, or port 8899 (HTTP and SOCKS5) for whatever you point at it.</dd></div>
+<div><dt>Phones</dt><dd>iPhone and Android by a QR code, or a built-in VPN (IKEv2, WireGuard) that covers all their apps.</dd></div>
+<div><dt>Development</dt><dd>iOS Simulator, Android emulator, virtual machines and Docker containers.</dd></div>
+</dl>
+</section>
+
+<section>
+<h2>Protocols by name, not just bytes</h2>
+<p>The list shows the operation that was called. An error inside an answer counts as a failure, even when the status says 200.</p>
+<dl class="rows">
+<div><dt>Web</dt><dd>HTTP/1.1, HTTP/2, WebSocket, gRPC, GraphQL, JSON-RPC, SOAP, server-sent events, HLS, DASH, DNS over HTTPS, WebDAV, OAuth.</dd></div>
+<div><dt>Mail</dt><dd>SMTP, IMAP and POP3, with TLS or STARTTLS, as messages with their attachments.</dd></div>
+<div><dt>Any other TCP</dt><dd>Message by message, also when TLS begins in the middle: PostgreSQL, LDAP, XMPP, FTP, MQTT and more.</dd></div>
+</dl>
+</section>
+
+<section>
+<h2>Find text even when it is encoded</h2>
+<p>One search looks through addresses, headers, bodies and files, and inside tokens, base64, hex and compressed values.</p>
+<pre class="find" tabindex="0">ann@example.com                             <i>anywhere, also inside a token</i>
+<b>host:</b>example.com <b>method:</b>POST <b>status:</b>4xx     <i>all must match</i>
+<b>app:</b>Slack OR <b>app:</b>Mail                       <i>either</i>
+<b>json.user.id:</b>5  <b>header.x-api-key:</b>abc        <i>one field</i>
+<b>size:</b>&gt;1M  <b>duration:</b>&gt;500  <b>file:</b>pdf           <i>large, slow, with a file</i></pre>
+</section>
+
+<section>
+<h2>Stop a message and change it</h2>
+<p>A breakpoint holds a request, an answer or a single WebSocket message until you decide. Rules do the same by themselves.</p>
+<p style="margin:32px 0 0;max-width:none"><img class="shot" src="images/breakpoint.png" width="2000" height="1206" loading="lazy" alt="A request held at a breakpoint, with the buttons More Time, Edit, Go On and Abort"></p>
+<dl class="rows">
+<div><dt>Breakpoints</dt><dd>Edit the message, answer it yourself, or drop it. They can wait for any text, such as an email address inside a token.</dd></div>
+<div><dt>Rules</dt><dd>Set headers, cookies, JSON fields, bodies and statuses. Send to another server, answer without one, delay or block.</dd></div>
+<div><dt>Bad network</dt><dd>Latency, low speed, broken connections, outages and no DNS, for one app or host. Real packet loss for the whole Mac.</dd></div>
+</dl>
+</section>
+
+<section>
+<h2>Hand the search to an AI agent</h2>
+<p class="intro">The app is an MCP server and a command line tool, with the same functions as the window.</p>
+<p class="said">“Look at what this app sends when I sign in, and tell me what fails.”</p>
+<ul class="intro">
+<li>Off until you allow it, and every call is listed.</li>
+<li>Known kinds of passwords, tokens and cookies are hidden from agents.</li>
+<li>Runs without a window for scripts and build machines.</li>
+</ul>
+</section>
+
+<section class="start" id="start">
+<h2>Build it</h2>
+<p>Needs macOS 15 or later, Xcode with Swift 6, and XcodeGen.</p>
+<pre tabindex="0">brew install xcodegen
+git clone {{ site.github.repository_url }}.git traffic-inspector
+cd traffic-inspector
+make run</pre>
+<div class="pair">
+<ol>
+<li>On <b>Setup</b>, trust the certificate and choose the system proxy setting.</li>
+<li>On <b>Apps and hosts</b>, choose the apps. Restart those that were open.</li>
+<li>Press <b>Start</b>.</li>
+</ol>
+<p style="color:var(--soft);margin:8px 0 0">This build is unsigned and has everything but the system extension. For that you need an Apple Developer account: see the <a href="{{ site.github.repository_url }}#with-the-system-extension">README</a>.</p>
+</div>
+</section>
+
+<section>
+<h2>Good to know</h2>
+<div class="pair">
+<ul>
+<li>Recorded traffic stays on your Mac, and is deleted after 7 days unless you change that.</li>
+<li>The certificate authority is made on your Mac. Its key stays there.</li>
+<li>The app has no telemetry.</li>
+</ul>
+<ul>
+<li>HTTP/3 cannot be read: captured apps are moved to HTTP/2.</li>
+<li>SSL pinning is reported, not circumvented.</li>
+<li>Use it for your own apps and devices, or for those you may test.</li>
+</ul>
+</div>
+<p><a href="GUIDE.html#limits">All limits, with the reasons</a></p>
+</section>
+</main>
+
+<footer><div class="wrap"><span>Traffic Inspector</span><a href="GUIDE.html">User guide</a><a href="ARCHITECTURE.html">Architecture</a><a href="{{ site.github.repository_url }}">GitHub</a></div></footer>
+<script>
+const wire = document.getElementById("wire");
+const move = e => {
+  const b = wire.getBoundingClientRect();
+  wire.style.setProperty("--x", e.clientX - b.left + "px");
+  wire.style.setProperty("--y", e.clientY - b.top + "px");
+};
+wire.addEventListener("pointermove", move);
+wire.addEventListener("pointerdown", move);
+</script>
+</body>
+</html>

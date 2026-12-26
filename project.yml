@@ -1,0 +1,158 @@
+# The Xcode project is generated from this file: make gen
+name: TrafficInspector
+
+options:
+  bundleIdPrefix: at
+  deploymentTarget:
+    macOS: "15.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    DEVELOPMENT_TEAM: J4NANQ9H36
+    CODE_SIGN_STYLE: Automatic
+    CODE_SIGN_IDENTITY: "Apple Development"
+    ENABLE_HARDENED_RUNTIME: YES
+    SWIFT_VERSION: "6.0"
+    MACOSX_DEPLOYMENT_TARGET: "15.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    # The extension's identifier must start with the app's.
+    TI_APP_ID: at.traffic-inspector
+    TI_EXT_ID: $(TI_APP_ID).extension
+    TI_PROXY_ENTITLEMENT: app-proxy-provider
+  configs:
+    Release:
+      # Developer ID allows a proxy only in a system extension, under a name of its own.
+      TI_PROXY_ENTITLEMENT: app-proxy-provider-systemextension
+      # Otherwise a debugger of any program of this user could read the decrypted traffic and the certificate's key.
+      CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
+
+packages:
+  InspectorKit:
+    path: .
+
+targets:
+  TrafficInspector:
+    type: application
+    platform: macOS
+    sources: [App]
+    dependencies:
+      - package: InspectorKit
+        product: InspectorCore
+      - package: InspectorKit
+        product: InspectorEngine
+      - package: InspectorKit
+        product: InspectorAgent
+      - package: InspectorKit
+        product: InspectorModules
+      # What agents and scripts start.
+      - target: InspectorTool
+        embed: true
+        link: false
+        codeSign: true
+        copy:
+          destination: wrapper
+          subpath: Contents/Helpers
+      - target: InspectorExtension
+        embed: true
+        codeSign: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(TI_APP_ID)
+        PRODUCT_NAME: Traffic Inspector
+        PRODUCT_MODULE_NAME: TrafficInspectorApp
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Traffic Inspector
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSApplicationCategoryType: public.app-category.developer-tools
+        NSLocationWhenInUseUsageDescription: Only for the name of your Wi-Fi network, which a phone's proxy profile needs, and of the networks on the page Wi-Fi. macOS counts them as a location.
+        NSBluetoothAlwaysUsageDescription: Only for the page Bluetooth, which lists the devices around that announce themselves.
+        NSLocalNetworkUsageDescription: Captured apps may connect to devices on your network, and phones connect to the proxy.
+        NSBonjourServices: [_http._tcp]
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: $(TI_APP_ID).session
+            UTTypeDescription: Traffic Inspector Session
+            UTTypeConformsTo: [public.data]
+            UTTypeTagSpecification:
+              public.filename-extension: [tisession]
+    entitlements:
+      path: App/TrafficInspector.entitlements
+      properties:
+        com.apple.developer.networking.networkextension: [$(TI_PROXY_ENTITLEMENT)]
+        com.apple.developer.system-extension.install: true
+        com.apple.security.personal-information.location: true
+
+  InspectorTool:
+    type: tool
+    platform: macOS
+    sources: [Sources/inspector]
+    dependencies:
+      - package: InspectorKit
+        product: InspectorCore
+      - package: InspectorKit
+        product: InspectorEngine
+      - package: InspectorKit
+        product: InspectorAgent
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(TI_APP_ID).tool
+        PRODUCT_NAME: inspector
+        PRODUCT_MODULE_NAME: InspectorTool
+        SKIP_INSTALL: YES
+
+  InspectorExtension:
+    type: system-extension
+    platform: macOS
+    sources: [Extension]
+    dependencies:
+      - package: InspectorKit
+        product: InspectorCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(TI_EXT_ID)
+        # A system extension bundle is named after its identifier.
+        PRODUCT_NAME: $(TI_EXT_ID)
+        PRODUCT_MODULE_NAME: InspectorExtension
+        SKIP_INSTALL: YES
+        OTHER_LDFLAGS: -lbsm
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+    info:
+      path: Extension/Info.plist
+      properties:
+        CFBundleDisplayName: Traffic Inspector Extension
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        # Without it the system does not accept the bundle as an extension.
+        CFBundlePackageType: SYSX
+        NSSystemExtensionUsageDescription: Hands the connections of the apps you choose to Traffic Inspector.
+        NetworkExtension:
+          NEMachServiceName: $(DEVELOPMENT_TEAM).$(TI_EXT_ID)
+          NEProviderClasses:
+            com.apple.networkextension.app-proxy: $(PRODUCT_MODULE_NAME).TransparentProxyProvider
+    entitlements:
+      path: Extension/InspectorExtension.entitlements
+      properties:
+        com.apple.developer.networking.networkextension: [$(TI_PROXY_ENTITLEMENT)]
+        com.apple.security.app-sandbox: true
+        com.apple.security.network.client: true
+        # Without it the sandbox lets datagrams out but not the answers in: an unconnected socket receives like a server.
+        com.apple.security.network.server: true
+        com.apple.security.application-groups: [$(DEVELOPMENT_TEAM).$(TI_APP_ID)]
+    postBuildScripts:
+      # macOS replaces an installed extension only when its version changes: the version follows the sources.
+      - name: Stamp build number
+        basedOnDependencyAnalysis: false
+        inputFiles: [$(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)]
+        script: |
+          digest=$(cd "${SRCROOT}" && cat project.yml Extension/*.swift Sources/InspectorCore/*.swift | shasum -a 256 | cut -c1-8)
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 1.$((16#${digest}))" "${TARGET_BUILD_DIR}/${INFOPLIST_PATH}"
+
+schemes:
+  TrafficInspector:
+    build:
+      targets:
+        TrafficInspector: all
