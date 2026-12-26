@@ -6,6 +6,11 @@ build/
 DerivedData/
 xcuserdata/
 *.xcuserstate
+# Settings of a release build, and keys
+.env
+*.p8
+*.p12
+*.key
 # Logs and local state
 *.log
 .DS_Store

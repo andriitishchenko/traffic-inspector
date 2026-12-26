@@ -74,7 +74,7 @@ This builds and opens the app without signing. Everything works but the system e
 
 ### With the system extension
 
-macOS loads it only from a signed and notarized app, so you need an Apple Developer account. Put your team and identifiers in `project.yml`, `scripts/ExportOptions.plist` and the `Makefile`, store a notarytool profile named `traffic-inspector`, and run `make install`.
+macOS loads it only from a signed and notarized app, so you need an Apple Developer account. Put your team and identifiers in `project.yml`, `scripts/ExportOptions.plist` and the `Makefile`, copy `.env.example` to `.env` and fill it in (or store a notarytool profile named `traffic-inspector`), and run `make install`.
 
 | Command | Result |
 |---|---|

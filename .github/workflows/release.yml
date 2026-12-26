@@ -57,7 +57,7 @@ jobs:
           rm "$RUNNER_TEMP/certificates.p12"
           # Apple's certificate that issued them: without it they count as invalid.
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/DeveloperIDG2CA.cer" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
-          security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$keychain"
+          security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$keychain" || true # The image may have it already, which is an error here.
           security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
           security list-keychains -d user -s "$keychain" login.keychain-db
           for kind in Application Installer; do

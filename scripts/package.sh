@@ -10,8 +10,13 @@ id=$(plutil -extract CFBundleIdentifier raw "$info")
 system=$(plutil -extract LSMinimumSystemVersion raw "$info")
 team=$(codesign -dvv "$app" 2>&1 | sed -n 's/^TeamIdentifier=//p')
 
-# The keychain may hold certificates of several teams: only the one of the app's team will do.
-identity=$(security find-identity -v | sed -n "s/.*\"\(Developer ID Installer: .*($team)\)\".*/\1/p" | head -1)
+# The keychain may hold certificates of several teams, and an old and a new one of the same name: take the app's team, and the one that ends last.
+identity="" last=0
+while read -r hash; do
+	end=$(security find-certificate -a -Z -p -c "Developer ID Installer" | awk -v h="$hash" '/^SHA-1 hash:/ { ours = $3 == h } ours && /-----BEGIN/, /-----END/' | openssl x509 -noout -enddate | cut -d= -f2)
+	end=$(LC_ALL=C date -j -f "%b %e %T %Y %Z" "$end" +%s)
+	if [ "$end" -gt "$last" ]; then identity=$hash last=$end; fi
+done < <(security find-identity -v | sed -n "s/.*) \([0-9A-F]\{40\}\) \"Developer ID Installer: .*($team)\".*/\1/p")
 if [ -z "$identity" ]; then echo "No Developer ID Installer certificate of team $team in the keychain" >&2; exit 1; fi
 
 work=build/pkg out="build/TrafficInspector-$version.pkg"

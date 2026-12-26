@@ -1,3 +1,7 @@
+# Settings of a release build: see .env.example.
+-include .env
+export ASC_KEY_PATH ASC_KEY_ID ASC_ISSUER_ID
+
 SCHEME := TrafficInspector
 CONFIG := Debug
 APP     = build/Build/Products/$(CONFIG)/Traffic Inspector.app
@@ -5,7 +9,7 @@ XCODE   = xcodebuild -project TrafficInspector.xcodeproj -scheme $(SCHEME) -conf
 RELEASE = build/export/Traffic Inspector.app
 # The notarytool profile in the keychain.
 NOTARY := traffic-inspector
-# A build server uses an App Store Connect API key instead.
+# With an App Store Connect API key, that key instead.
 NOTARY_AUTH = $(if $(ASC_KEY_PATH),--key "$(ASC_KEY_PATH)" --key-id "$(ASC_KEY_ID)" --issuer "$(ASC_ISSUER_ID)",--keychain-profile $(NOTARY))
 
 .PHONY: gen icon build build-unsigned release notarize pkg test install run cli logs clean
