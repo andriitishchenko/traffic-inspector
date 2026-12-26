@@ -81,8 +81,24 @@ macOS loads it only from a signed and notarized app, so you need an Apple Develo
 | `make run` | Unsigned build, opened. Everything but the system extension |
 | `make release` | Release build signed with Developer ID, in `build/export` |
 | `make install` | The same, notarized by Apple and put in `/Applications` |
+| `make pkg` | Notarized installer, `build/TrafficInspector-<version>.pkg` |
 | `make test` | All tests |
 | `make cli` | The engine alone, printing to the terminal |
+
+### Release on GitHub
+
+A tag such as `v1.0.0` starts [the release workflow](.github/workflows/release.yml): it runs `make pkg` on GitHub's Mac and puts the installer in Releases. The tag must match `MARKETING_VERSION` in `project.yml`.
+
+It needs an environment named `release` (Settings → Environments) with these secrets. Let it take only tags `v*`, and require your approval.
+
+| Secret | Value |
+|---|---|
+| `CERTIFICATES_P12` | The certificates Developer ID Application and Developer ID Installer with their keys, in one `.p12` file, as base64 |
+| `CERTIFICATES_PASSWORD` | The password of that file |
+| `ASC_KEY_P8` | The text of an App Store Connect API key (`.p8`), for notarization and signing profiles |
+| `ASC_KEY_ID`, `ASC_ISSUER_ID` | The identifiers of that key |
+
+`scripts/release-secrets.sh` makes these values from your certificates and keys, and copies them to the clipboard one after another.
 
 ## Connect an AI agent
 

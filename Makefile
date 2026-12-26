@@ -5,8 +5,10 @@ XCODE   = xcodebuild -project TrafficInspector.xcodeproj -scheme $(SCHEME) -conf
 RELEASE = build/export/Traffic Inspector.app
 # The notarytool profile in the keychain.
 NOTARY := traffic-inspector
+# A build server uses an App Store Connect API key instead.
+NOTARY_AUTH = $(if $(ASC_KEY_PATH),--key "$(ASC_KEY_PATH)" --key-id "$(ASC_KEY_ID)" --issuer "$(ASC_ISSUER_ID)",--keychain-profile $(NOTARY))
 
-.PHONY: gen icon build build-unsigned release notarize test install run cli logs clean
+.PHONY: gen icon build build-unsigned release notarize pkg test install run cli logs clean
 
 ## The Xcode project is made from project.yml.
 gen:
@@ -37,8 +39,14 @@ release: gen
 ## Once before: xcrun notarytool store-credentials $(NOTARY) --team-id J4NANQ9H36
 notarize: release
 	ditto -c -k --keepParent "$(RELEASE)" build/notarize.zip
-	xcrun notarytool submit build/notarize.zip --keychain-profile $(NOTARY) --wait
+	xcrun notarytool submit build/notarize.zip $(NOTARY_AUTH) --wait
 	xcrun stapler staple "$(RELEASE)"
+
+## The installer to give to others, build/TrafficInspector-<version>.pkg: signed with Developer ID Installer and notarized, like the app in it.
+pkg: notarize
+	scripts/package.sh
+	set -e; for p in build/TrafficInspector-*.pkg; do \
+		xcrun notarytool submit "$$p" $(NOTARY_AUTH) --wait; xcrun stapler staple "$$p"; done
 
 ## Notarized release build in /Applications: macOS installs system extensions only for apps there.
 install: notarize

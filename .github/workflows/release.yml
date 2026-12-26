@@ -1,0 +1,87 @@
+# Builds the notarized installer for a version tag and puts it in Releases. The secrets are described in README.md.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency: release
+
+jobs:
+  release:
+    runs-on: xcode-27
+    # Holds the secrets, and waits for an approval if the environment asks for one.
+    environment: release
+    timeout-minutes: 90
+    env:
+      XCODE: "27.3"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag is the project's version
+        run: |
+          version=$(sed -n 's/^ *MARKETING_VERSION: *"\(.*\)"/\1/p' project.yml)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then echo "::error::The tag is $GITHUB_REF_NAME, project.yml has $version"; exit 1; fi
+
+      # By version: the image names a release candidate's folder differently.
+      - name: Choose Xcode
+        run: |
+          for app in /Applications/Xcode*.app; do
+            if [ "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$XCODE" ]; then
+              echo "DEVELOPER_DIR=$app/Contents/Developer" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          echo "::error::No Xcode $XCODE on this image"; ls -d /Applications/Xcode*.app; exit 1
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Import the certificates
+        env:
+          CERTIFICATES_P12: ${{ secrets.CERTIFICATES_P12 }}
+          CERTIFICATES_PASSWORD: ${{ secrets.CERTIFICATES_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/release.keychain-db" password=$(openssl rand -hex 24)
+          printf '%s' "$CERTIFICATES_P12" | base64 --decode > "$RUNNER_TEMP/certificates.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/certificates.p12" -k "$keychain" -f pkcs12 -P "$CERTIFICATES_PASSWORD" \
+            -T /usr/bin/codesign -T /usr/bin/productbuild
+          rm "$RUNNER_TEMP/certificates.p12"
+          # Apple's certificate that issued them: without it they count as invalid.
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/DeveloperIDG2CA.cer" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+          security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          for kind in Application Installer; do
+            security find-identity -v "$keychain" | grep -q "Developer ID $kind" || { echo "::error::No valid Developer ID $kind certificate in CERTIFICATES_P12"; exit 1; }
+          done
+
+      - name: Build, sign and notarize
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          export ASC_KEY_PATH="$RUNNER_TEMP/key.p8"
+          printf '%s\n' "$ASC_KEY_P8" > "$ASC_KEY_PATH"
+          unset ASC_KEY_P8
+          make pkg
+
+      - name: Remove the keys
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/key.p8" "$RUNNER_TEMP/certificates.p12"
+          security delete-keychain "$RUNNER_TEMP/release.keychain-db" || true
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" build/TrafficInspector-*.pkg --verify-tag --generate-notes --title "Traffic Inspector ${GITHUB_REF_NAME#v}"

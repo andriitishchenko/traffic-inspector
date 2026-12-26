@@ -26,5 +26,10 @@ codesign -f -s - -o runtime -i "$id.tool" "$app/Contents/Helpers/inspector"
 codesign -f -s - -o runtime --entitlements build/extension.entitlements "$app/Contents/Library/SystemExtensions/$extension.systemextension"
 codesign -f -s - -o runtime --entitlements build/app.entitlements "$app"
 
-xcodebuild -exportArchive -archivePath "$archive" -exportOptionsPlist scripts/ExportOptions.plist -exportPath build/export -allowProvisioningUpdates
+# A build server has no account in Xcode: it signs in with an App Store Connect API key.
+auth=()
+if [ -n "${ASC_KEY_PATH:-}" ]; then
+	auth=(-authenticationKeyPath "$ASC_KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+fi
+xcodebuild -exportArchive -archivePath "$archive" -exportOptionsPlist scripts/ExportOptions.plist -exportPath build/export -allowProvisioningUpdates ${auth[@]+"${auth[@]}"}
 codesign --verify --deep --strict "build/export/Traffic Inspector.app"
