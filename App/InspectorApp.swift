@@ -24,6 +24,14 @@ struct InspectorApp: App {
                 Button("Open Session…") { SessionFiles.open { openWindow(id: "session", value: $0) } }.keyboardShortcut("o")
                 Button("Compose Request…") { openWindow(id: "compose") }.keyboardShortcut("k")
             }
+            // Without an item in the menu nothing opens the find bar of a body.
+            CommandGroup(after: .pasteboard) {
+                Button("Find in Text…") {
+                    let item = NSMenuItem()
+                    item.tag = NSTextFinder.Action.showFindInterface.rawValue
+                    NSApp.sendAction(#selector(NSResponder.performTextFinderAction(_:)), to: nil, from: item)
+                }.keyboardShortcut("f")
+            }
             CommandMenu("Capture") {
                 Button(model.isCapturing ? "Stop" : "Start") { model.isCapturing ? model.stop() : model.start() }.keyboardShortcut("r")
                 Toggle("Rules, Breakpoints and Bad Network", isOn: $model.interventions).keyboardShortcut("i", modifiers: [.command, .shift])

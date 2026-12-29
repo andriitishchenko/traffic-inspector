@@ -1,59 +1,17 @@
 @testable import InspectorCore
 import XCTest
 
-final class RedactorGapTests: XCTestCase {
-    private func body(_ s: String, _ type: String? = "application/json") -> String { String(decoding: Redactor.body(Data(s.utf8), contentType: type), as: UTF8.self) }
-
-    func testNamesAreFoundInAnyForm() {
-        for name in ["user_password", "user[password]", "user%5Bpassword%5D", "X-Amz-Signature", "client-secret", "apiKey", "refresh_token"] {
-            XCTAssertFalse(body("a=1&\(name)=hunter2&b=2", "application/x-www-form-urlencoded").contains("hunter2"), name)
-            XCTAssertFalse(Redactor.url("/x?a=1&\(name)=hunter2&b=2").contains("hunter2"), name)
-        }
-        let fields = ["X-Access-Token", "Private-Token", "X-Auth-Key", "Authorization"].map { Header($0, "hunter2") } + [Header("X-Page", "2")]
-        XCTAssertEqual(Redactor.redact(fields).map(\.value), Array(repeating: Redactor.mark, count: 4) + ["2"])
-        XCTAssertEqual(body("a=1&page=2", "application/x-www-form-urlencoded"), "a=1&page=2")
-    }
-    func testJSONValuesOfEveryKind() {
-        let out = body(#"{"password":123456,"x_password":"p1","payload":"{\"password\":\"p2\",\"city\":\"Kyiv\"}","n":5}"#)
-        for secret in ["123456", "p1", "p2"] { XCTAssertFalse(out.contains(secret), out) }
-        XCTAssertTrue(out.contains("Kyiv") && out.contains(#""n":5"#), out)
-    }
-    func testALongValueDoesNotSwitchItOff() {
-        for piece in ["QUJD", #"\n"#, #"a\\\""#] {
-            let long = String(repeating: piece, count: 250_000)
-            XCTAssertEqual(body(#"{"signature":""# + long + #"","password":"hunter2","n":1}"#), #"{"signature":"\#(Redactor.mark)","password":"\#(Redactor.mark)","n":1}"#)
-        }
-        let inner = body(#"{"p":"{\"signature\":\""# + String(repeating: "QUJD", count: 250_000) + #"\",\"password\":\"hunter2\"}"}"#)
-        XCTAssertEqual(inner, #"{"p":"{\"signature\":\"\#(Redactor.mark)\",\"password\":\"\#(Redactor.mark)\"}"}"#)
-        XCTAssertFalse(body(#"{"password":"hunt"#).contains("hunt"), "cut off")
-    }
-    func testAddressesInTextAndAfterAHash() {
-        XCTAssertFalse(Redactor.url("https://a.com/cb#access_token=abc123&state=1").contains("abc123"))
-        XCTAssertEqual(body(#"{"url":"https://h/x?access_token=abc123","n":1}"#), #"{"url":"https://h/x?access_token=\#(Redactor.mark)","n":1}"#)
-        XCTAssertEqual(body(#"<a href="/x?a=1&amp;token=abc123">go</a>"#, "text/html"), #"<a href="/x?a=1&amp;token=\#(Redactor.mark)">go</a>"#)
-    }
-    func testBytesThatAreNotTextStay() {
-        let data = Data("name=caf".utf8) + [0xE9] + Data("&password=hunter2&x=".utf8) + [0xFF]
-        XCTAssertEqual(Redactor.body(data, contentType: "application/x-www-form-urlencoded"), Data("name=caf".utf8) + [0xE9] + Data("&password=\(Redactor.mark)&x=".utf8) + [0xFF])
-        let clean = Data([0, 1, 0xFE, 0xFF])
-        XCTAssertEqual(Redactor.body(clean, contentType: nil), clean)
-    }
-    func testTheCharsetIsThatOfTheNewText() {
-        let sent = "city=Z\u{fc}rich&password=hunter2".data(using: .isoLatin1)!
-        let m = Redactor.message([Header("Content-Type", "application/x-www-form-urlencoded; charset=iso-8859-1")], body: sent)
-        XCTAssertEqual(m.headers.first("Content-Type"), "application/x-www-form-urlencoded; charset=utf-8")
-        XCTAssertEqual(String(decoding: m.body, as: UTF8.self), "city=Zürich&password=\(Redactor.mark)")
-    }
-    func testOriginalsAndTrailers() {
-        var e = makeExchange(target: "/x?token=s1")
-        e.originalRequest = OriginalHead(line: "POST /x?token=s2", headers: [Header("Cookie", "s3")])
-        e.response.trailers = [Header("X-Auth-Token", "s4")]
-        let text = "\(Redactor.exchange(e))"
-        for secret in ["s1", "s2", "s3", "s4"] { XCTAssertFalse(text.contains(secret), secret) }
-    }
-}
-
 final class ChangeTests: XCTestCase {
+    func testDeepJSONInUTF16BehindATextOfBrackets() throws {
+        for encoding in [String.Encoding.utf16, .utf16LittleEndian, .utf16BigEndian, .utf32LittleEndian] {
+            let closed = String(repeating: "]", count: 1000), deep = String(repeating: "[", count: 400) + String(repeating: "]", count: 400)
+            XCTAssertNil(JSONValue.objects(try XCTUnwrap("[\"\(closed)\",\(deep)]".data(using: encoding))), "\(encoding)")
+            // Half of U+2200 is the byte of a quote, half of U+5B00 that of a bracket.
+            let flat = "[\"\u{2200}\u{5B00}\",\"" + String(repeating: "[", count: 200) + "\"]"
+            XCTAssertNotNil(JSONValue.objects(try XCTUnwrap(flat.data(using: encoding))), "\(encoding)")
+        }
+    }
+
     func testOnlyTheFieldChanges() {
         func set(_ json: String, _ path: String, _ value: String) -> String? { JSONPath.set(Data(json.utf8), path: path, to: value).map { String(decoding: $0, as: UTF8.self) } }
         XCTAssertEqual(set(#" {"z": 19.99, "a" : 1.0,"u":"\u00e9\/"} "#, "a", "2.50"), #" {"z": 19.99, "a" : 2.50,"u":"\u00e9\/"} "#)
@@ -80,6 +38,45 @@ final class ChangeTests: XCTestCase {
         XCTAssertEqual(JSONPath.values(Data("\n {\"active\":true,\"off\":false,\"n\":1}".utf8), key: "active"), ["true"])
         XCTAssertEqual(JSONPath.values(Data(#"{"off":false,"n":1,"d":19.99}"#.utf8), key: "off"), ["false"])
         XCTAssertEqual(JSONPath.values(Data(#"{"n":1}"#.utf8), key: "n"), ["1"])
+        XCTAssertEqual(JSONPath.values(Data(#"{"n":[0.30000000000000004,1.0,59.99,-0.5]}"#.utf8), key: "n"), ["0.30000000000000004", "1", "59.99", "-0.5"])
+    }
+
+    func testJSONWithAByteOrderMarkOrInUTF16() throws {
+        let json = #"{"a":5}"#, marked = Data("\u{FEFF}\(json)".utf8), wide = try XCTUnwrap("[1, 2]".data(using: .utf16LittleEndian))
+        for data in [marked, try XCTUnwrap(json.data(using: .utf16))] { XCTAssertEqual(JSONPath.values(data, key: "a"), ["5"]) }
+        XCTAssertEqual(JSONPath.set(marked, path: "a", to: "6"), Data("\u{FEFF}{\"a\":6}".utf8))
+        XCTAssertNil(JSONPath.set(wide, path: "0", to: "6"), "one byte of the new value for two of the old would break it")
+        XCTAssertEqual(JSONPath.set(Data(json.utf8), path: "a", to: "\u{FEFF}6"), Data(#"{"a":6}"#.utf8))
+    }
+
+    func testIndentedJSONKeepsItsNumbers() throws {
+        let json = #"{"price":59.99,"one":1.0,"big":12345678901234567890123,"e":1E5,"list":[ ],"none":{},"é\u00e9":"\u00e9\/\n","off":false,"no":null,"in":[1.10,{"b":2}]}"#
+        XCTAssertEqual(TextDecoding.pretty(Data(json.utf8)), #"""
+        {
+          "big" : 12345678901234567890123,
+          "e" : 1E5,
+          "in" : [
+            1.10,
+            {
+              "b" : 2
+            }
+          ],
+          "list" : [],
+          "no" : null,
+          "none" : {},
+          "off" : false,
+          "one" : 1.0,
+          "price" : 59.99,
+          "éé" : "é/\n"
+        }
+        """#)
+        XCTAssertEqual(TextDecoding.pretty(Data([0xEF, 0xBB, 0xBF]) + Data("[0.1]".utf8)), "[\n  0.1\n]")
+        XCTAssertEqual(TextDecoding.pretty(Data(" 59.99 ".utf8)), "59.99")
+        XCTAssertEqual(TextDecoding.pretty(try XCTUnwrap(#"{"a":"b"}"#.data(using: .utf16LittleEndian)))?.contains("\"a\" : \"b\""), true)
+        XCTAssertEqual(TextDecoding.pretty(Data("[1,}".utf8)), "[1,}")
+    }
+    func testHeaderLinesWithAnyLineEnd() {
+        XCTAssertEqual(MIME.headerFields("A: 1\r\nB: 2\nC: 3\r\n x"), [Header("A", "1"), Header("B", "2"), Header("C", "3 x")])
     }
 }
 
@@ -103,6 +100,53 @@ final class OddContentTests: XCTestCase {
         XCTAssertEqual(parts.count, 2)
         XCTAssertEqual(parts.first?.children.map { String(decoding: $0.body, as: UTF8.self) }, ["one", "two"])
         XCTAssertEqual(parts.last.map { String(decoding: $0.body, as: UTF8.self) }, "three")
+    }
+
+    func testWordsThatShareACharacterOrLackPadding() {
+        XCTAssertEqual(MIME.decodeWords("=?utf-8?B?0L/R?=\r\n =?UTF-8?B?gNC4?= x"), "при x")
+        XCTAssertEqual(MIME.decodeWords("Re: =?utf-8?Q?=D0?= =?utf-8?Q?=BF?="), "Re: п")
+        XCTAssertEqual(MIME.decodeWords("=?utf-8?B?SGVsbG8?= =?koi8-r?B?8NLJ18XU?="), "HelloПривет")
+        XCTAssertEqual(MIME.decodeWords("=?utf-8?Q?a?= =?utf-8?Q?=D0?= b"), "a=D0 b")
+    }
+
+    func testNamesInEveryForm() {
+        func name(_ s: String) -> String? { TextDecoding.parameter("filename", in: "attachment; " + s) }
+        XCTAssertEqual(name(#"filename="EURO.txt"; filename*=utf-8''%e2%82%ac.txt"#), "€.txt")
+        XCTAssertEqual(name("filename*=iso-8859-1'en'%A3%20rates"), "£ rates")
+        XCTAssertEqual(name("filename*0*=utf-8''%D0%BF%D1; filename*1*=%80; filename*2=.txt"), "пр.txt")
+        XCTAssertEqual(name(#"filename*0="long "; filename*1="name.txt""#), "long name.txt")
+        XCTAssertEqual(name(#"filename="a\"b;c.txt"; size=1"#), #"a"b;c.txt"#)
+        XCTAssertEqual(name(#"filename="C:\dir\f.txt""#), #"C:\dir\f.txt"#)
+        XCTAssertNil(name("size=1"))
+    }
+
+    func testTheFirstEmptyLineEndsTheHead() {
+        let mixed = MIME.splitHead(Data("A: 1\n\none\r\n\r\ntwo".utf8))
+        XCTAssertEqual(mixed.headers, [Header("A", "1")])
+        XCTAssertEqual(mixed.body, Data("one\r\n\r\ntwo".utf8))
+        let parts = MIME.multipart(Data("--b\n\nhello\n--b\n\n1\n\n2\n--b--\n".utf8), contentType: "multipart/mixed; boundary=b")
+        XCTAssertEqual(parts.map { String(decoding: $0.body, as: UTF8.self) }, ["hello", "1\n\n2"])
+    }
+
+    func testBase64WithoutPadding() {
+        func body(_ s: String) -> String { String(decoding: MIME.parse(Data("Content-Transfer-Encoding: base64\r\n\r\n\(s)".utf8)).body, as: UTF8.self) }
+        XCTAssertEqual(body("SGVs\r\nbG8\r\n"), "Hello")
+        XCTAssertEqual(body("SGVsbG8gd"), "Hello ")
+        XCTAssertEqual(body("not, base64"), "not, base64")
+    }
+
+    func testTextCutInsideACharacter() {
+        let cut = Data("привет, это текст".utf8).dropLast()
+        XCTAssertEqual(TextDecoding.pretty(cut, contentType: "text/plain; charset=utf-8"), "привет, это текс")
+        XCTAssertNil(TextDecoding.pretty(Data([0x41, 0xC3])))
+        var e = makeExchange(target: "/x")
+        e.response.headers = [Header("Content-Type", "text/plain")]
+        XCTAssertTrue(AnalyzerRegistry.searchText(e, Data(), cut).contains("привет"))
+    }
+
+    func testADocumentReadsAsItLooks() {
+        let type = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        XCTAssertEqual(FileInspector.text(presentation(slides: 1, text: Data("<a:t>R&amp;D &amp;lt; &lt;x&gt;</a:t><a:br/><a:t>two</a:t>".utf8)), type: type), "R&D &lt; <x> two")
     }
 
     /// Many entries, all of the same compressed data.
@@ -135,6 +179,9 @@ final class OddContentTests: XCTestCase {
         XCTAssertEqual(FileInspector.type(of: Data("a{}".utf8), at: "/x/a.css"), "text/css")
         XCTAssertEqual(FileInspector.type(of: Data([0x89, 0x50, 0x4E, 0x47, 0, 0]), at: "/x/a.css"), "image/png")
         XCTAssertEqual(FileInspector.type(of: Data("a".utf8), at: "/x/a"), "text/plain")
+        XCTAssertEqual(FileInspector.type(of: Data("[hidden] { display: none }".utf8), at: "/x/a.css"), "text/css")
+        XCTAssertEqual(FileInspector.type(of: Data("{ let a = 1 }".utf8), at: "/x/a.js"), "text/javascript")
+        XCTAssertEqual(FileInspector.type(of: Data("{\"a\":1}".utf8), at: "/x/a.txt"), "application/json")
     }
 }
 
@@ -152,6 +199,49 @@ final class ExportTests: XCTestCase {
         XCTAssertTrue(CurlExporter.command(e, body: Data([0, 0, 0, 0, 5, 0x0A, 3]) + Data("bob".utf8)).hasPrefix("echo AAAAAAUKA2JvYg== | base64 -D | curl"))
     }
 
+    /// Nobody here can decode zstd: sent without the header, the server would take the packed bytes for the content.
+    func testCurlSaysHowABodyThatCannotBeDecodedIsPacked() {
+        var e = makeExchange()
+        for (coding, isKept) in [("zstd", true), ("gzip", false)] {
+            e.request.headers = [Header("Content-Encoding", coding)]
+            XCTAssertEqual(CurlExporter.command(e, body: Data([0x28, 0xB5, 0x2F, 0xFD])).contains("Content-Encoding"), isKept, coding)
+        }
+    }
+
+    func testCurlWithoutABodyOrAValue() {
+        var e = makeExchange(target: "/x")
+        e.method = "HEAD"
+        e.request.headers = [Header("X-Empty", ""), Header("X-Full", "1")]
+        let command = CurlExporter.command(e, body: Data())
+        XCTAssertTrue(command.hasPrefix("curl --globoff --head 'https://"), command)
+        XCTAssertTrue(command.contains("-H 'X-Empty;'"), command)
+        XCTAssertTrue(command.contains("-H 'X-Full: 1'"), command)
+    }
+
+    /// To Swift a quote with an accent after it is another character; to the shell it is a quote.
+    func testAShellRunsNothingOfTheTrafficInACurlCommand() throws {
+        var e = makeExchange(target: "/x?a='\u{301}")
+        let text = "'\u{301}; echo run; '\u{301}\r\n'"
+        e.request.headers = [Header("X", text)]
+        let out = try Shell.run("/bin/sh", ["-c", "curl() { for a; do printf '%s|' \"$a\"; done; }\n" + CurlExporter.command(e, body: Data(text.utf8))])
+        XCTAssertEqual(out, ["--globoff", "-X", "POST", e.url, "-H", "X: \(text)", "-H", "Content-Type:", "--data-raw", text, "--compressed", ""].joined(separator: "|"))
+    }
+
+    func testCurlKeepsThePathTheServerNameAndEveryByte() {
+        var e = makeExchange(target: "/a/../b")
+        e.request.headers = [Header("Host", "other.example"), Header("Content-Type", "text/plain")]
+        let command = CurlExporter.command(e, body: Data([0xEF, 0xBB, 0xBF, 0x41]))
+        XCTAssertTrue(command.contains("--path-as-is") && command.contains("-H 'Host: other.example'"), command)
+        XCTAssertTrue(command.hasPrefix("echo 77u/QQ== |"), "a byte order mark is not text: \(command)")
+        e.request.headers = [Header("Host", "API.example.com")]
+        XCTAssertFalse(CurlExporter.command(e, body: Data()).contains("Host"))
+        XCTAssertTrue(CurlExporter.command(e, body: Data(repeating: 65, count: 1_200_000)).hasSuffix("--data-binary @-"), "too long for an argument")
+    }
+
+    func testQuotedPrintableTakesOnlyHexDigits() {
+        XCTAssertEqual(String(decoding: MIME.quotedPrintable(Data("a=3Db =+1 =-1 =\r\nc".utf8)), as: UTF8.self), "a=b =+1 =-1 c")
+    }
+
     func testAddressesOfVersionSix() throws {
         let e = makeExchange(host: "::1", target: "/x")
         XCTAssertEqual(e.url, "https://[::1]/x")
@@ -165,7 +255,7 @@ final class ExportTests: XCTestCase {
         e.request.bodySize = request.count
         try AnalyzerRegistry.finish(&e, request: request, response: Data(), store: a)
         let har = dir.appendingPathComponent("\(UUID()).har")
-        try HARExporter().export(ExporterRegistry.items([e], from: a, redact: false), to: har)
+        try HARExporter().export(ExporterRegistry.items([e], from: a), to: har)
         XCTAssertEqual(try HARImporter.load(har, into: b), 1)
         let out = try XCTUnwrap(b.exchanges().first)
         return (out, b.body(out, .request))
@@ -173,6 +263,25 @@ final class ExportTests: XCTestCase {
     func testBytesSurviveHAR() throws {
         XCTAssertEqual(try roundTrip(makeExchange(), request: Data([0xFF, 0xFE, 1, 2])).request, Data([0xFF, 0xFE, 1, 2]))
         XCTAssertEqual(try roundTrip(makeExchange(), request: Data("//4BAg==".utf8)).request, Data("//4BAg==".utf8))
+    }
+
+    func testAnswersAndAddressesSurviveHAR() throws {
+        let bytes = Data([0xEF, 0xBB, 0xBF, 0x41])
+        XCTAssertEqual(try roundTrip(makeExchange(), request: bytes).request, bytes)
+        for target in ["/x?q=[abc]&r={a,b}|c", "/%zz", "/a/../b?", "//x//"] { XCTAssertEqual(try roundTrip(makeExchange(target: target), request: Data()).exchange.target, target) }
+        var e = makeExchange()
+        e.status = nil
+        XCTAssertNil(try roundTrip(e, request: Data()).exchange.status)
+    }
+
+    func testHARFilesOfOtherTools() throws {
+        let har = dir.appendingPathComponent("a.har"), store = try SessionStore(url: dir.appendingPathComponent("a.tisession"))
+        try Data(#"{"log":{"entries":[{"request":{"method":"POST","url":"ws://a.b/x y#z","postData":{"mimeType":"application/x-www-form-urlencoded","params":[{"name":"a","value":"1 &é"},{"name":"b"}]}},"response":{"status":200,"content":{"encoding":"base64","text":"QUJD\r\nREVG"}}}]}}"#.utf8).write(to: har)
+        XCTAssertEqual(try HARImporter.load(har, into: store), 1)
+        let e = try XCTUnwrap(store.exchanges().first)
+        XCTAssertEqual(e.url, "http://a.b/x%20y")
+        XCTAssertEqual(String(decoding: store.body(e, .request), as: UTF8.self), "a=1%20%26%C3%A9&b=")
+        XCTAssertEqual(store.body(e, .response), Data("ABCDEF".utf8))
     }
 
     func testAnImpossibleTimeInAFile() throws {
@@ -250,17 +359,6 @@ final class ExportTests: XCTestCase {
         program.waitUntilExit()
         XCTAssertTrue(try owned(by: program.processIdentifier))
     }
-
-    func testASecretIsNotFoundByGuessing() throws {
-        var e = makeExchange()
-        e.request.headers = [Header("Authorization", "Bearer sesame")]
-        let store = try SessionStore(url: dir.appendingPathComponent("g.tisession"))
-        try store.save(e)
-        func found(_ hiding: Bool, _ c: FilterCondition) -> Int { TrafficSearch.filter([e], .condition(c), store, hidingSecrets: hiding).count }
-        let guess = FilterCondition(.requestHeader, .hasPrefix, "Bearer s", key: "Authorization")
-        XCTAssertEqual(found(false, guess), 1)
-        XCTAssertEqual(found(true, guess), 0)
-    }
 }
 
 /// What is recorded can be found and read before the index is made, and clearing leaves nothing behind.
@@ -274,6 +372,19 @@ final class SessionStoreTests: XCTestCase {
 
     private func found(_ word: String, in s: SessionStore) throws -> Set<UUID> {
         Set(TrafficSearch.filter(try s.exchanges(), FilterQuery.parse(word), s).map(\.id))
+    }
+
+    /// A new session begins while the old one is being saved: its bodies must not be missing in the copy.
+    func testACloseDuringACopyWaitsForItsEnd() throws {
+        let s = try SessionStore(url: dir.appendingPathComponent("a.tisession")), e = makeExchange(), target = dir.appendingPathComponent("b.tisession")
+        try s.record(e, [.init(side: .response, data: Data("body".utf8))])
+        try s.keepOpen {
+            s.close()
+            XCTAssertEqual(s.rawBody(e.id, .response), Data("body".utf8))
+        }
+        XCTAssertNil(s.rawBody(e.id, .response), "closed at the end")
+        XCTAssertThrowsError(try s.copy([e], to: target))
+        XCTAssertThrowsError(try ExporterRegistry.export([e], with: "har", from: s, to: target))
     }
 
     func testAnExchangeIsFoundBeforeAndAfterItIsIndexed() throws {

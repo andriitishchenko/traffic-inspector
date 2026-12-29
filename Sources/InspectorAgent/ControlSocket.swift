@@ -26,12 +26,14 @@ public enum ControlSocket {
         return getpeereid(fd, &uid, &gid) == 0 && uid == getuid()
     }
 
-    private static func prepare(_ fd: Int32, timeout seconds: Int) {
+    /// False when the other side has left already: then macOS sets nothing, and writing an answer would end the whole app with SIGPIPE.
+    private static func prepare(_ fd: Int32, timeout seconds: Int) -> Bool {
         var on: Int32 = 1, t = timeval(tv_sec: seconds, tv_usec: 0)
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size)) == 0 else { return false }
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &t, socklen_t(MemoryLayout<timeval>.size))
         _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        return true
     }
 
     /// Up to a zero byte, which JSON never has, or the other side's end. The end alone is not enough: on a busy Mac the reader
@@ -94,8 +96,7 @@ public enum ControlSocket {
                     guard ControlSocket.isOurUser(c) else { close(c); continue }
                     slots.wait()
                     DispatchQueue.global().async {
-                        ControlSocket.prepare(c, timeout: 10)
-                        guard let data = ControlSocket.readAll(c), let q = try? JSONValue(parsing: data), let tool = q["tool"]?.string else { close(c); slots.signal(); return }
+                        guard ControlSocket.prepare(c, timeout: 10), let data = ControlSocket.readAll(c), let q = try? JSONValue(parsing: data), let tool = q["tool"]?.string else { close(c); slots.signal(); return }
                         Task {
                             let r = await call(tool, q["arguments"] ?? [:], q["client"]?.string ?? "Command line")
                             _ = ControlSocket.writeAll(c, Data(JSONValue.object(["text": .string(r.text), "error": .bool(r.isError)]).text().utf8))
@@ -123,7 +124,7 @@ public enum ControlSocket {
         let a = try address(url), fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw AgentError("No socket: \(String(cString: strerror(errno)))") }
         defer { close(fd) }
-        prepare(fd, timeout: 180)
+        _ = prepare(fd, timeout: 180)
         guard with(a, { connect(fd, $0, $1) }) == 0, isOurUser(fd) else { return nil }
         guard writeAll(fd, Data(JSONValue.object(["tool": .string(tool), "arguments": arguments, "client": .string(client)]).text().utf8)), shutdown(fd, SHUT_WR) == 0,
               let data = readAll(fd), let r = try? JSONValue(parsing: data), let text = r["text"]?.string else { throw AgentError("Traffic Inspector did not answer; it may have quit") }

@@ -167,15 +167,17 @@ enum WiFiFrame {
         guard d.count >= 10 else { return other("damaged") }
         let type = Int(d[0] >> 2 & 3), sub = Int(d[0] >> 4), flags = d[1]
         func address(_ i: Int) -> String? { d.count >= i + 6 ? d[i..<(i + 6)].map { String(format: "%02x", $0) }.joined(separator: ":") : nil }
-        let to = address(4) ?? "", from = type == 1 && [12, 13].contains(sub) ? nil : address(10)
+        let to = address(4) ?? "", from = type == 1 && [7, 12, 13].contains(sub) ? nil : address(10)
         var fields = [Header("to", to)] + (from.map { [Header("from", $0)] } ?? []), kind: String, title = "\(from ?? "?") → \(to)"
         if flags & 8 != 0 { fields.append(Header("retry", "yes")) }
+        // With the order bit there are four bytes more before the content (HT Control).
+        let more = flags & 0x80 != 0 ? 4 : 0
         switch type {
         case 0:
             kind = management[sub]
             if let b = address(16) { fields.append(Header("bssid", b)) }
-            if let start = [0: 28, 2: 34, 4: 24, 5: 36, 8: 36][sub], flags & 0x40 == 0, let name = ssid(d, start) { fields.append(Header("ssid", name)); title = (name.isEmpty ? "(no name)" : name) + "  " + title }
-            if [10, 12].contains(sub), d.count >= 26, flags & 0x40 == 0 { let reason = Int(d[24]) | Int(d[25]) << 8; fields.append(Header("reason", String(reason))); title += "  reason \(reason)" }
+            if let start = [0: 28, 2: 34, 4: 24, 5: 36, 8: 36][sub], flags & 0x40 == 0, let name = ssid(d, start + more) { fields.append(Header("ssid", name)); title = (name.isEmpty ? "(no name)" : name) + "  " + title }
+            if [10, 12].contains(sub), d.count >= 26 + more, flags & 0x40 == 0 { let reason = Int(d[24 + more]) | Int(d[25 + more]) << 8; fields.append(Header("reason", String(reason))); title += "  reason \(reason)" }
         case 1: kind = control[sub] ?? "control"
         case 2:
             kind = sub & 4 != 0 ? "no_data" : "data"

@@ -34,7 +34,19 @@ public final class VPNDevices: @unchecked Sendable {
 
     init() {
         url = InspectorPaths.authority.appendingPathComponent("vpn.json")
-        devices = (try? JSONDecoder().decode([VPNDevice].self, from: Data(contentsOf: url))) ?? []
+        devices = Self.read(url) ?? []
+    }
+
+    private static func read(_ url: URL) -> [VPNDevice]? { try? JSONDecoder().decode([VPNDevice].self, from: Data(contentsOf: url)) }
+
+    /// The app and the command-line tool may run at the same time: a change starts from what the file has now, not from what it had at our start.
+    private func change<T>(_ work: () throws -> T) throws -> T {
+        try lock.withLock {
+            try Authority.alone {
+                devices = Self.read(url) ?? devices
+                return try work()
+            }
+        }
     }
 
     public var all: [VPNDevice] { lock.withLock { devices } }
@@ -46,7 +58,7 @@ public final class VPNDevices: @unchecked Sendable {
     public func add(name: String) throws -> VPNDevice {
         let name = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60))
         guard !name.isEmpty else { throw EngineError("The device needs a name.") }
-        return try lock.withLock {
+        return try change {
             guard !devices.contains(where: { $0.name == name }) else { throw EngineError("There is a device “\(name)” already.") }
             guard devices.count < Self.limit, let number = (2...250).first(where: { n in !devices.contains { $0.number == n } }) else { throw EngineError("There are too many devices. Remove some.") }
             // Letters and digits that are not mistaken for one another: on Android the secret is typed.
@@ -60,7 +72,7 @@ public final class VPNDevices: @unchecked Sendable {
     }
 
     public func remove(_ id: UUID) throws {
-        try lock.withLock { try save(devices.filter { $0.id != id }) }
+        try change { try save(devices.filter { $0.id != id }) }
         onRemoved?(id)
     }
 

@@ -24,14 +24,16 @@ enum FilterCoding {
         guard let name = o["field"]?.string, let field = FilterField.allCases.first(where: { $0.rawValue.lowercased() == name.lowercased() }) else {
             throw AgentError("A filter object is {\"all\": […]}, {\"any\": […]}, {\"not\": …} or {\"field\", \"op\", \"value\", \"key\"}. Fields: \(FilterField.allCases.map(\.rawValue).joined(separator: ", "))")
         }
-        let opName = o["op"]?.string ?? "contains"
+        // Null is as good as left out.
+        func text(_ key: String) -> String? { v[key].map { $0.string ?? $0.text() } }
+        let opName = text("op") ?? "contains"
         guard let op = FilterOp(rawValue: opName) else { throw AgentError("No operator “\(opName)”. There are: \(FilterOp.allCases.map(\.rawValue).joined(separator: ", "))") }
-        let value = o["value"].map { $0.string ?? $0.text() } ?? ""
+        let value = text("value") ?? ""
         // As in the search bar: 2xx is every status that begins with 2.
         if field == .status, op == .contains || op == .equals, value.range(of: "^[1-9][xX]{2}$", options: .regularExpression) != nil {
             return .condition(FilterCondition(field, .matches, "^\(value.prefix(1))", negated: o["negated"]?.bool ?? false))
         }
-        return .condition(FilterCondition(field, op, value, key: o["key"]?.string ?? "", negated: o["negated"]?.bool ?? false))
+        return .condition(FilterCondition(field, op, value, key: text("key") ?? "", negated: o["negated"]?.bool ?? false))
     }
 
     /// The search bar takes anything it does not know for a word to search. A typing error of an agent must not go unnoticed like that.
@@ -48,7 +50,8 @@ enum FilterCoding {
 
     static func encode(_ node: FilterNode) -> JSONValue {
         let simple = simplify(node)
-        if let text = text(simple), tree(simplify(FilterQuery.parse(text))) == tree(simple) { return .string(text) }
+        // Read as `decode` will: it refuses words that look like a typing error, such as localhost:8080.
+        if let text = text(simple), let back = try? query(text), tree(simplify(back)) == tree(simple) { return .string(text) }
         return tree(simple)
     }
 
@@ -107,7 +110,7 @@ enum FilterCoding {
             }
             out = c.field.rawValue + (c.key.isEmpty ? "" : "." + c.key) + ":" + value
         }
-        if out.contains(" ") { out = "\"\(out)\"" }
+        if out.contains(where: \.isWhitespace) { out = "\"\(out)\"" }
         return (c.negated ? "-" : "") + out
     }
 }
@@ -128,29 +131,23 @@ enum ActionCoding {
         })
     })
 
-    static func encode(_ a: RuleAction, hidesSecrets: Bool) -> JSONValue {
+    static func encode(_ a: RuleAction) -> JSONValue {
         func o(_ type: String, _ fields: [String: JSONValue]) -> JSONValue { .object(fields.merging(["type": .string(type)]) { a, _ in a }) }
-        func body(_ s: String, _ type: String? = nil) -> JSONValue { .string(hidesSecrets ? String(decoding: Redactor.body(Data(s.utf8), contentType: type), as: UTF8.self) : s) }
-        func value(_ name: String, _ v: String) -> JSONValue { .string(hidesSecrets ? Redactor.redact([Header(name, v)])[0].value : v) }
         switch a {
         case .setMethod(let m): return o("set_method", ["method": .string(m)])
         case let .redirect(host, port): return o("redirect", ["host": .string(host)].merging(port.map { ["port": .int($0)] } ?? [:]) { a, _ in a })
         case let .replaceInURL(find, with, regex): return o("replace_in_url", ["find": .string(find), "with": .string(with), "regex": .bool(regex)])
-        case let .setQuery(name, v): return o("set_query", ["name": .string(name), "value": .string(hidesSecrets ? String(Redactor.url("?\(name)=\(v)").dropFirst(name.count + 2)) : v)])
-        case let .setHeader(name, v): return o("set_header", ["name": .string(name), "value": value(name, v)])
+        case let .setQuery(name, v): return o("set_query", ["name": .string(name), "value": .string(v)])
+        case let .setHeader(name, v): return o("set_header", ["name": .string(name), "value": .string(v)])
         case .removeHeader(let name): return o("remove_header", ["name": .string(name)])
-        case let .setCookie(name, v): return o("set_cookie", ["name": .string(name), "value": value("Cookie", v)])
+        case let .setCookie(name, v): return o("set_cookie", ["name": .string(name), "value": .string(v)])
         case let .setJSON(path, v):
-            let secret = hidesSecrets && JSONPath.keys(path).contains { key in
-                let probe = (try? JSONSerialization.data(withJSONObject: [key: "x"])) ?? Data()
-                return String(decoding: Redactor.body(probe, contentType: nil), as: UTF8.self).contains(Redactor.mark)
-            }
-            return o("set_json", ["path": .string(path), "value": secret ? .string(Redactor.mark) : (try? JSONValue(parsing: Data((body(v).string ?? v).utf8))) ?? body(v)])
-        case let .replaceInBody(find, with, regex): return o("replace_in_body", ["find": body(find), "with": body(with), "regex": .bool(regex)])
-        case .setBody(let b): return o("set_body", ["body": body(b)])
+            return o("set_json", ["path": .string(path), "value": (try? JSONValue(parsing: Data(v.utf8))) ?? .string(v)])
+        case let .replaceInBody(find, with, regex): return o("replace_in_body", ["find": .string(find), "with": .string(with), "regex": .bool(regex)])
+        case .setBody(let b): return o("set_body", ["body": .string(b)])
         case .setBodyFromFile(let path): return o("set_body_from_file", ["path": .string(path)])
         case .setStatus(let s): return o("set_status", ["status": .int(s)])
-        case let .respond(status, type, b): return o("respond", ["status": .int(status), "content_type": .string(type), "body": body(b, type)])
+        case let .respond(status, type, b): return o("respond", ["status": .int(status), "content_type": .string(type), "body": .string(b)])
         case let .respondWithFile(path, status): return o("respond_with_file", ["path": .string(path), "status": .int(status)])
         case .block(let kind): return o("block", ["how": .string(kind.rawValue)])
         case .delay(let ms): return o("delay", ["milliseconds": .int(ms)])
@@ -201,11 +198,13 @@ enum ActionCoding {
             return p
         }
         switch type {
-        case "set_method": return .setMethod(try text("method").uppercased())
+        case "set_method": return .setMethod(try AgentTools.method(try text("method")))
         case "redirect":
             let port = v["port"] == nil ? nil : try number("port")
             guard port.map({ (1...65535).contains($0) }) ?? true else { throw AgentError("Ports are 1 to 65535") }
-            return .redirect(host: try text("host"), port: port)
+            let host = try text("host")
+            guard !host.contains("/"), host.filter({ $0 == ":" }).count != 1 else { throw AgentError("redirect: host is only a name or an address, such as staging.example.com; the port goes into port") }
+            return .redirect(host: host, port: port)
         case "replace_in_url": return .replaceInURL(find: try pattern(), with: try text("with"), regex: regex)
         case "set_query": return .setQuery(name: try text("name"), value: try text("value"))
         case "set_header": return .setHeader(name: try text("name"), value: try text("value"))
@@ -214,9 +213,10 @@ enum ActionCoding {
         case "set_json":
             let path = try text("path")
             guard JSONPath.isSettable(path) else { throw AgentError("set_json: not a path to a field: “\(path)”. For example player.health, items.*.hp (every item) or **.health (at any depth)") }
-            _ = try text("value")
+            // null is a value here, and not the same as none.
+            guard let value = v.object?["value"] else { throw AgentError("Action set_json needs “value”. Actions: \(help)") }
             // As JSON, so that the text "5" does not become the number.
-            return .setJSON(path: path, value: v["value"]!.text())
+            return .setJSON(path: path, value: value.text())
         case "replace_in_body": return .replaceInBody(find: try pattern(), with: try text("with"), regex: regex)
         case "set_body": return try file().map { .setBodyFromFile(path: $0) } ?? .setBody(try text("body"))
         case "set_body_from_file": return .setBodyFromFile(path: try checked(try text("path"), known))
@@ -237,7 +237,7 @@ enum ActionCoding {
     }
 
     /// Traffic can hold text that talks an agent into things. A rule that sends any file of this Mac to a server would be the worst of them.
-    private static func checked(_ path: String, _ known: Set<String>) throws -> String {
+    static func checked(_ path: String, _ known: Set<String>) throws -> String {
         if known.contains(path) { return path }
         let folder = InspectorPaths.agentFiles.resolvingSymlinksInPath().path
         let url = path.hasPrefix("/") || path.hasPrefix("~") ? URL(fileURLWithPath: (path as NSString).expandingTildeInPath) : InspectorPaths.agentFiles.appendingPathComponent(path)
@@ -268,7 +268,7 @@ enum SettingsCoding {
 
     static func apply(_ patch: JSONValue, to p: Profile) throws -> Profile {
         guard case .object = patch else { throw AgentError("settings is an object with only what is to change, for example {\"tls\": {\"http2\": false}}") }
-        if patch["scope"]?["apps"] != nil { throw AgentError("Use choose_apps for the list of apps") }
+        if patch["scope"]?.object?["apps"] != nil { throw AgentError("Use choose_apps for the list of apps") }
         let current = try encode(p), defaults = try encode(Profile(name: p.name))
         try check(patch, against: defaults, path: "")
         guard var o = current.merged(with: patch, defaults: defaults).object else { return p }
@@ -282,15 +282,17 @@ enum SettingsCoding {
         }
         var new: Profile
         do { new = try JSONValue.object(o).decoded(Profile.self) } catch let e as DecodingError { throw AgentError(describe(e)) }
-        (new.id, new.rules, new.breakpoints) = (p.id, p.rules, p.breakpoints)
+        // The apps too: `scope: null` is about the rest of the group.
+        (new.id, new.rules, new.breakpoints, new.scope.apps) = (p.id, p.rules, p.breakpoints, p.scope.apps)
         func filter(_ v: JSONValue?, _ now: FilterNode) throws -> FilterNode { try v.map { try FilterCoding.decode($0 == .null ? nil : $0) } ?? now }
         new.filter = try filter(patch.object?["filter"], p.filter)
-        new.conditions.scope = try filter(patch["conditions"]?.object?["scope"], p.conditions.scope)
+        new.conditions.scope = try filter(patch.object?["conditions"] == .null ? .null : patch["conditions"]?.object?["scope"], p.conditions.scope)
         if let bad = new.conditions.scope.conditions.first(where: { !$0.field.isConnectionLevel }) {
             throw AgentError("conditions.scope works on connections: only \(FilterField.allCases.filter(\.isConnectionLevel).map(\.rawValue).joined(separator: ", ")), not \(bad.field.rawValue)")
         }
-        new.savedFilters = try patch["savedFilters"]?.array.map { list in
-            try list.map { SavedFilter(name: $0["name"]?.string ?? "Filter", query: $0["query"]?.string ?? "", node: try FilterCoding.decode($0["filter"])) }
+        if let list = patch["savedFilters"], list.array == nil { throw AgentError("savedFilters is a list of {\"name\", \"query\", \"filter\"}") }
+        new.savedFilters = try patch.object?["savedFilters"].map { list in
+            try (list.array ?? []).map { SavedFilter(name: $0["name"]?.string ?? "Filter", query: $0["query"]?.string ?? "", node: try FilterCoding.decode($0["filter"])) }
         } ?? p.savedFilters
         try validate(new)
         return new

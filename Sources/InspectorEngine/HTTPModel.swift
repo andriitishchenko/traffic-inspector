@@ -38,6 +38,33 @@ final class DataBody: BodySource {
     func next() async throws -> Data? { data.withLock { defer { $0 = nil }; return $0 } }
 }
 
+/// A body whose end may never come: whoever does not want to wait for the next piece leaves it to the next reader. Read by one task at a time.
+final class PatientBody: BodySource {
+    private let body: BodySource
+    private let coming = Guarded<Task<Data?, Error>?>(nil)
+    init(_ body: BodySource) { self.body = body }
+    var trailers: [Header] { body.trailers }
+    var ended: Bool { coming.value == nil && body.ended }
+    func next() async throws -> Data? {
+        guard let piece = coming.withLock({ c in defer { c = nil }; return c }) else { return try await body.next() }
+        return try await piece.value
+    }
+    /// Whether `next` has something, or the end, before `deadline`.
+    func isReady(by deadline: ContinuousClock.Instant) async -> Bool {
+        let piece = coming.withLock { c in
+            let task = c ?? Task { [body] in try await body.next() }
+            c = task
+            return task
+        }
+        return await withCheckedContinuation { c in
+            let first = Guarded<CheckedContinuation<Bool, Never>?>(c)
+            let say: @Sendable (Bool) -> Void = { ready in first.withLock { f in defer { f = nil }; return f }?.resume(returning: ready) }
+            let limit = Task { try await Task.sleep(until: deadline, clock: .continuous); say(false) }
+            Task { _ = await piece.result; limit.cancel(); say(true) }
+        }
+    }
+}
+
 /// The client's side of one exchange: where the answer goes.
 protocol Responder: AnyObject, Sendable {
     /// 100 Continue and other interim answers.
@@ -50,11 +77,17 @@ protocol Responder: AnyObject, Sendable {
     func abort()
     /// Calls `f` once nobody waits for the answer any more, where that can be told without writing.
     func whenGone(_ f: @escaping @Sendable () -> Void)
+    /// For an answer without end, of which `passed` tells how much was written: calls `f` once the client has left, unless `whenGone` tells it. Returns what takes it back.
+    func whenLeft(_ passed: @escaping @Sendable () -> Int, _ f: @escaping @Sendable () -> Void) -> @Sendable () -> Void
     /// For a message held at a breakpoint. Unlike `whenGone`, the end of what an HTTP/1.1 client sends counts as leaving.
     var client: ClientLink { get }
+    /// The task that reads the request's body while it is passed on. It may go on after the answer.
+    func isRead(by task: Task<Void, Error>)
 }
 extension Responder {
+    func isRead(by task: Task<Void, Error>) {}
     func whenGone(_ f: @escaping @Sendable () -> Void) {}
+    func whenLeft(_ passed: @escaping @Sendable () -> Int, _ f: @escaping @Sendable () -> Void) -> @Sendable () -> Void { {} }
     var client: ClientLink { .permanent }
 }
 

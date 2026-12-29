@@ -27,6 +27,9 @@ public enum SystemProxy {
         public var enabled = false
         public var server = ""
         public var port = 0
+        /// It asks for a name and password. Nil when not, as in a file of an older version.
+        public var authenticated: Bool?
+        func leads(to s: Setting) -> Bool { (enabled, server, port) == (s.enabled, s.server, s.port) }
     }
     public struct Service: Codable, Hashable, Sendable {
         public var name: String
@@ -34,6 +37,8 @@ public enum SystemProxy {
         public var secure: Setting
         /// Everything that is not web traffic. Nil in a file of an older version, which did not change it.
         public var socks: Setting?
+        /// The port we put there, to know our setting by. Nil in a file of an older version.
+        public var ours: Int?
         /// Our own address, switched off, is what an earlier version left behind, not a wish of the user.
         func without(port: Int) -> Service {
             func clean(_ s: Setting) -> Setting { !s.enabled && s.server == "127.0.0.1" && s.port == port ? Setting() : s }
@@ -53,6 +58,7 @@ public enum SystemProxy {
             case "Enabled": s.enabled = p[1] == "Yes"
             case "Server": s.server = p[1]
             case "Port": s.port = Int(p[1]) ?? 0
+            case "Authenticated Proxy Enabled": s.authenticated = ["1", "Yes"].contains(p[1]) ? true : nil
             default: break
             }
         }
@@ -61,14 +67,18 @@ public enum SystemProxy {
     /// The first line of the list is an explanation; services with a star are off.
     static func services(_ text: String) -> [String] { text.split(separator: "\n").dropFirst().map(String.init).filter { !$0.hasPrefix("*") } }
 
+    /// Tests put another program here: the setting of the Mac they run on is not theirs.
+    static let tool = Guarded("/usr/sbin/networksetup")
+    private static func run(_ arguments: [String]) throws -> String { try Shell.run(tool.value, arguments) }
+
     public static func read() throws -> [Service] {
-        try services(Shell.run("/usr/sbin/networksetup", ["-listallnetworkservices"])).map { name in
-            Service(name: name, web: parse(try Shell.run("/usr/sbin/networksetup", ["-getwebproxy", name])),
-                    secure: parse(try Shell.run("/usr/sbin/networksetup", ["-getsecurewebproxy", name])), socks: try readSOCKS(name))
+        try services(run(["-listallnetworkservices"])).map { name in
+            Service(name: name, web: parse(try run(["-getwebproxy", name])),
+                    secure: parse(try run(["-getsecurewebproxy", name])), socks: try readSOCKS(name))
         }
     }
 
-    private static func readSOCKS(_ name: String) throws -> Setting { parse(try Shell.run("/usr/sbin/networksetup", ["-getsocksfirewallproxy", name])) }
+    private static func readSOCKS(_ name: String) throws -> Setting { parse(try run(["-getsocksfirewallproxy", name])) }
 
     static func commands(_ name: String, web: Setting, secure: Setting, socks: Setting? = nil) -> [[String]] {
         var out: [[String]] = []
@@ -95,7 +105,21 @@ public enum SystemProxy {
     /// Who switched it on. The guard acts only for its own program: another copy may have taken over meanwhile.
     private static var ownerFile: URL { InspectorPaths.root.appendingPathComponent("system-proxy-owner") }
     /// Set by a program that has ended without putting it back. One that still runs needs it.
-    public static var isLeftBehind: Bool { isOn && !(owner.map { $0 > 0 && $0 != getpid() && (kill($0, 0) == 0 || errno == EPERM) } ?? false) }
+    public static var isLeftBehind: Bool {
+        guard isOn else { return false }
+        guard let owner, owner > 0, owner != getpid(), let start = startOfProgram(owner) else { return true }
+        // Started after the note was written, it is another program with the same number: after a restart of the Mac that is likely.
+        let noted = (try? FileManager.default.attributesOfItem(atPath: ownerFile.path))?[.modificationDate] as? Date
+        return noted.map { start > $0.addingTimeInterval(5) } ?? false
+    }
+    /// Nil when it has ended, also when its parent has not taken note of that yet: `kill` finds such a program still.
+    private static func startOfProgram(_ pid: Int32) -> Date? {
+        guard kill(pid, 0) == 0 || errno == EPERM else { return nil }
+        var info = kinfo_proc(), size = MemoryLayout<kinfo_proc>.stride, name = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&name, 4, &info, &size, nil, 0) == 0 else { return .distantPast }
+        guard size > 0, Int32(info.kp_proc.p_stat) != SZOMB else { return nil }
+        return Date(timeIntervalSince1970: TimeInterval(info.kp_proc.p_starttime.tv_sec))
+    }
     static var owner: Int32? { (try? String(contentsOf: ownerFile, encoding: .utf8)).flatMap { Int32($0) } }
     private static let hasGuard = Guarded(false)
 
@@ -117,7 +141,7 @@ public enum SystemProxy {
     public static func guardProcess(_ pid: Int32, restore: ((Int32) throws -> Void)? = nil) throws {
         // What ends the program from a terminal must not end its guard.
         for s in [SIGINT, SIGHUP, SIGTERM] { signal(s, SIG_IGN) }
-        while kill(pid, 0) == 0 || errno == EPERM { usleep(300_000) }
+        while startOfProgram(pid) != nil { usleep(300_000) }
         guard isOn, owner == pid else { return }
         if let restore { try restore(pid) } else { try SystemProxy.restore(onlyOf: pid) }
     }
@@ -132,13 +156,16 @@ public enum SystemProxy {
             try JSONEncoder().encode(read().map { $0.without(port: port) }).write(to: backup, options: .atomic)
         }
         var saved = try JSONDecoder().decode([Service].self, from: Data(contentsOf: backup))
-        if saved.contains(where: { $0.socks == nil }) {
-            for i in saved.indices where saved[i].socks == nil { saved[i].socks = try readSOCKS(saved[i].name) }
-            try JSONEncoder().encode(saved).write(to: backup, options: .atomic)
+        // One that was removed meanwhile must not keep the others from getting the new port.
+        let there = Set(try run(["-listallnetworkservices"]).split(separator: "\n").dropFirst().map { String($0.hasPrefix("*") ? $0.dropFirst() : $0) })
+        for i in saved.indices {
+            if saved[i].socks == nil, there.contains(saved[i].name) { saved[i].socks = try readSOCKS(saved[i].name) }
+            saved[i].ours = port
         }
+        try JSONEncoder().encode(saved).write(to: backup, options: .atomic)
         let ours = Setting(enabled: true, server: "127.0.0.1", port: port)
-        for s in saved {
-            for c in commands(s.name, web: ours, secure: ours, socks: ours) { _ = try Shell.run("/usr/sbin/networksetup", c) }
+        for s in saved where there.contains(s.name) {
+            for c in commands(s.name, web: ours, secure: ours, socks: ours) { _ = try run(c) }
         }
     }
 
@@ -151,19 +178,26 @@ public enum SystemProxy {
     }
     private static func putBack() throws {
         guard isOn else { return }
-        for s in try JSONDecoder().decode([Service].self, from: Data(contentsOf: backup)) {
+        let saved = try JSONDecoder().decode([Service].self, from: Data(contentsOf: backup))
+        for s in saved {
             // A service may have been removed meanwhile.
-            for c in commands(s.name, web: s.web, secure: s.secure, socks: s.socks) { _ = try? Shell.run("/usr/sbin/networksetup", c) }
+            for c in commands(s.name, web: s.web, secure: s.secure, socks: s.socks) { _ = try? run(c) }
         }
-        let now = try read()
-        if let left = now.first(where: { $0.all.contains(where: isLocal) && !before($0.name) }) {
-            throw StoreError("The proxy setting of “\(left.name)” could not be put back. Turn it off in System Settings → Network → Details → Proxies.")
+        // Another local proxy may be there: one the user had before, or one of a service that came meanwhile.
+        let current = try read()
+        let left = current.first { now in
+            let before = saved.first { $0.name == now.name }
+            return now.all.contains { s in isLocal(s) && (before.map { !$0.all.contains(where: s.leads) } ?? saved.first?.ours.map { $0 == s.port } ?? true) }
         }
+        if let left { throw StoreError("The proxy setting of “\(left.name)” could not be put back. Turn it off in System Settings → Network → Details → Proxies.") }
         try FileManager.default.removeItem(at: backup)
-    }
-    private static func before(_ name: String) -> Bool {
-        let saved = (try? JSONDecoder().decode([Service].self, from: Data(contentsOf: backup))) ?? []
-        return saved.first { $0.name == name }.map { $0.all.contains(where: isLocal) } ?? false
+        // The password cannot be read, so it cannot be put back: whether macOS has kept it shows only now.
+        let locked = saved.filter { s in
+            current.first { $0.name == s.name }.map { now in zip(s.all, now.all).contains { $0.enabled && $0.authenticated == true && $1.authenticated != true } } ?? false
+        }
+        if !locked.isEmpty {
+            throw StoreError("The proxy setting is back, but the name and password for it are not. Enter them again for \(locked.map { "“\($0.name)”" }.joined(separator: ", ")) in System Settings → Network → Details → Proxies.")
+        }
     }
     private static func isLocal(_ s: Setting) -> Bool { s.enabled && s.server == "127.0.0.1" }
 }
@@ -186,12 +220,14 @@ public enum KernelLoss {
         /usr/sbin/dnctl pipe \(pipe) config \(pipeConfig)
         printf '%s\\n' 'dummynet out quick proto { tcp udp } from any to any\(port) pipe \(pipe)' 'dummynet in quick proto { tcp udp } from any\(port) to any pipe \(pipe)' | /sbin/pfctl -a '\(anchor)' -f - 2>/dev/null
         if [ ! -s \(tokenFile) ]; then /sbin/pfctl -E 2>&1 | /usr/bin/sed -n 's/^Token : //p' > \(tokenFile); fi
+        if [ ! -s \(tokenFile) ]; then /bin/rm -f \(tokenFile); /sbin/pfctl -a '\(anchor)' -F all 2>/dev/null; echo 'The packet filter could not be switched on.' >&2; exit 1; fi
         """
     }
     public static let offScript = """
     /sbin/pfctl -a '\(anchor)' -F all 2>/dev/null
     /usr/sbin/dnctl -q pipe \(pipe) delete 2>/dev/null
-    if [ -s \(tokenFile) ]; then /sbin/pfctl -X "$(/bin/cat \(tokenFile))" 2>/dev/null; /bin/rm -f \(tokenFile); fi
+    if [ -s \(tokenFile) ]; then /sbin/pfctl -X "$(/bin/cat \(tokenFile))" 2>/dev/null; fi
+    /bin/rm -f \(tokenFile)
     exit 0
     """
     /// Exists while the kernel loses packets for us, even after a crash of the app.
@@ -249,7 +285,8 @@ public enum Shell {
         p.arguments = arguments
         p.standardOutput = out
         p.standardError = out
-        if input != nil { p.standardInput = inPipe }
+        // Never our own input: adb would read the messages of an MCP client from it.
+        p.standardInput = input == nil ? FileHandle.nullDevice : inPipe
         try p.run()
         if let input { inPipe.fileHandleForWriting.write(input); try? inPipe.fileHandleForWriting.close() }
         let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
@@ -262,7 +299,7 @@ public enum Shell {
 
     /// Asks for an administrator with the system's own dialog; the password never comes here.
     public static func runAsAdministrator(_ script: String, prompt: String) throws {
-        func quoted(_ s: String) -> String { "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
+        func quoted(_ s: String) -> String { "\"" + s.replacingOccurrences(of: "\\", with: "\\\\", options: .literal).replacingOccurrences(of: "\"", with: "\\\"", options: .literal) + "\"" }
         try run("/usr/bin/osascript", ["-e", "do shell script \(quoted(script)) with prompt \(quoted(prompt)) with administrator privileges"])
     }
 }

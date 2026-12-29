@@ -235,7 +235,8 @@ struct IKEProposal {
 
     /// The first offer we can do, reduced to one transform of each type. `needsGroup`: a key agreement comes with it.
     static func choose(_ offers: [IKEProposal], proto: UInt8, spi: Data, preferredGroup: UInt16?) -> (answer: IKEPayload, suite: IKESuite, theirs: IKEProposal)? {
-        for o in offers where o.proto == proto {
+        // An offer with a kind of transform we do not know, such as a second key agreement, is to be passed over (RFC 7296, 3.3.6).
+        for o in offers where o.proto == proto && o.transforms.allSatisfy({ (1...5).contains($0.type) }) {
             // Integrity goes with CBC only; "none" with GCM is allowed.
             let cipher = o.transforms.first { t in
                 t.type == 1 && [128, 256].contains(t.keyBits ?? 0) && (t.id == 20 || (t.id == 12 && o.has(3, 12)))

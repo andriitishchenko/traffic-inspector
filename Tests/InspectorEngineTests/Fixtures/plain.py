@@ -1,5 +1,5 @@
 """A plain HTTP server that does what servers should not. Prints its port."""
-import socket, sys, threading, time, json
+import socket, sys, threading, time, json, gzip
 st = {"open":0, "seen":[]}; lock=threading.Lock()
 def head(f):
     out=[]
@@ -20,7 +20,25 @@ def serve(c):
             n=0
             for l in h:
                 if l.lower().startswith(b"content-length:"): n=int(l.split(b":")[1])
+            if p=="/early": c.sendall(b"HTTP/1.1 413 No\r\nContent-Length: 2\r\n\r\nno")
+            # The bytes in the path, a pause at each dash. Those of "now" are sent before the body is read, which it never is.
+            now=p.startswith("/now/")
+            if now or p.startswith("/raw/"):
+                if not now: f.read(n)
+                for i,part in enumerate(p[5:].split("-")):
+                    if i: time.sleep(.3)
+                    c.sendall(bytes.fromhex(part))
+                if now: time.sleep(30); return
+                continue
             b=f.read(n)
+            # In chunks: as it came, with the trailers.
+            if any(l.lower().startswith(b"transfer-encoding:") for l in h):
+                while True:
+                    l=f.readline(); b+=l; size=int(l,16)
+                    if size: b+=f.read(size+2); continue
+                    while l!=b"\r\n": l=f.readline(); b+=l
+                    break
+            if p=="/early": continue
             if p!="/state":
                 with lock: st["seen"].append(p)
             if p=="/ws":
@@ -29,7 +47,12 @@ def serve(c):
                     d=f.read1(65536)
                     if not d: return
                     c.sendall(d)
+            if p=="/tcp":
+                c.sendall(b"HTTP/1.1 101 UPGRADED\r\nUpgrade: tcp\r\nConnection: Upgrade\r\n\r\n"); d=f.read(); time.sleep(.2); c.sendall(d+b" bye"); return
             if p=="/silent": c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"); return
+            if p=="/silent-late": c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"); time.sleep(.1); return
+            if p=="/cut": c.sendall(b"HTTP/1.1 200 OK\r\nContent-Le"); return
+            if p=="/gzip": z=gzip.compress(b"plain words"); c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n\r\n"%len(z)+z); continue
             if p=="/both": c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"); continue
             if p=="/latin": c.sendall(b"HTTP/1.1 200 OK\r\nX-Name: caf\xe9\r\nContent-Length: 2\r\n\r\nok"); continue
             if p=="/endless":
@@ -39,7 +62,9 @@ def serve(c):
                     while True: c.sendall(b"x"*65536)
                 finally:
                     with lock: st["open"]-=1
-            if p=="/state": d=json.dumps(st).encode()
+            if p=="/head": d=b"".join(h).replace(b"\r\n",b"|")
+            elif p=="/asked": d=b"".join(h)+b"\r\n!"
+            elif p=="/state": d=json.dumps(st).encode()
             else: d=(m+b" "+p.encode()+b" "+b).strip()
             c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n"%len(d)+(b"" if m==b"HEAD" else d))
     except OSError: pass

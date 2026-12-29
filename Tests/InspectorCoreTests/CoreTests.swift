@@ -37,6 +37,27 @@ final class FilterTests: XCTestCase {
         XCTAssertTrue(match("url:/items\\?token/", e))
         XCTAssertTrue(match("pid:42", e))
         XCTAssertFalse(match("pid:4", e), "numbers match whole")
+        XCTAssertTrue(match("host:example.com\tmethod:POST\npath:/v1/", e), "any space separates")
+    }
+
+    func testMoreThanAndLessThanLeaveTheNumberItselfOut() {
+        var e = makeExchange()
+        e.status = 400
+        for q in ["status:<400", "status:>400", "responseSize:>0", "port:<443"] { XCTAssertFalse(match(q, e), q) }
+        for q in ["status:<=400", "status:>=400", "status:<401", "status:>399", "status:>399.5", "responseSize:<1k"] { XCTAssertTrue(match(q, e), q) }
+        XCTAssertFalse(match("status:<400.0", e))
+        // As the conditions of the window make it.
+        for (value, holds) in [("4xx", true), ("4XX", true), ("5xx", false)] {
+            XCTAssertEqual(FilterEvaluator.matches(.condition(FilterCondition(.status, .equals, value)), FilterSubject(e) { _ in Data() }), holds, value)
+        }
+    }
+
+    func testCookiesWithoutAValueAreListed() {
+        var e = makeExchange()
+        e.request.headers = [Header("Cookie", "a=; b=x=y; c")]
+        e.response.headers = [Header("Set-Cookie", "sid=; Max-Age=0")]
+        XCTAssertEqual(Cookies.parse(e), [Header("a", ""), Header("b", "x=y"), Header("sid", "")])
+        XCTAssertFalse(match("cookie.sid:*", e))
     }
 
     func testBodyFields() {
@@ -68,9 +89,39 @@ final class FilterTests: XCTestCase {
         let mail = TrafficSource(name: "Mail", signingID: "com.apple.mail")
         XCTAssertEqual(scope.decide(source: mail, host: "imap.gmail.com", port: 993), .inspect)
         XCTAssertNotEqual(scope.decide(source: mail, host: "imap.gmail.com", port: 443), .inspect)
+        scope.apps.append(AppRule(name: "Mail", bundleID: "com.apple.mail", hosts: ["example.com"], ports: [443]))
+        XCTAssertEqual(scope.decide(source: mail, host: "example.com", port: 443), .inspect, "the second row for the same app counts too")
+        XCTAssertEqual(scope.decide(source: mail, host: "imap.gmail.com", port: 993), .inspect)
+        XCTAssertEqual(scope.decide(source: mail, host: "example.com", port: 993), .tunnel("host not selected for the app"), "rows are not mixed")
+        XCTAssertEqual(scope.decide(source: mail, host: "example.com", port: 25), .tunnel("port not selected for the app"))
+        scope.mode = .allExcept
+        XCTAssertEqual(scope.decide(source: mail, host: "imap.gmail.com", port: 993), .tunnel("app excluded"))
+        XCTAssertEqual(scope.decide(source: mail, host: "example.com", port: 443), .tunnel("app excluded"))
+        XCTAssertEqual(scope.decide(source: mail, host: "example.com", port: 993), .inspect, "only what the rows name is left out")
+        XCTAssertTrue(scope.covers(mail), "some of it still is")
+        scope.apps.append(AppRule(name: "Mail", bundleID: "com.apple.mail"))
+        XCTAssertFalse(scope.covers(mail))
+        scope.mode = .selected
+        XCTAssertTrue(scope.covers(mail))
+        XCTAssertFalse(scope.covers(TrafficSource(name: "other", signingID: "test.other")))
+        scope.apps.removeLast()
         let tool = AppRule(name: "tools", path: "/opt/tools")
         XCTAssertTrue(tool.matches(TrafficSource(name: "x", path: "/opt/tools/bin/x")))
         XCTAssertFalse(tool.matches(TrafficSource(name: "x", path: "/opt/tools2/x")))
+    }
+}
+
+final class PortScopeTests: XCTestCase {
+    /// The host of a bare address is not known yet, so it is read on to find it; the port is.
+    func testAPortThatIsNotChosenIsLeftAlone() {
+        var scope = CaptureScope()
+        scope.mode = .all
+        scope.ports = [443]
+        scope.includeHosts = ["a.com"]
+        let app = TrafficSource(name: "x", pid: 5), link = ExtensionSettings(port: 1, token: "", ownPID: 1, scope: scope, blockQUIC: true)
+        XCTAssertEqual(scope.decide(source: app, host: "10.1.2.3", port: 25), .tunnel("port not selected"))
+        XCTAssertEqual(link.route(source: app, host: "10.1.2.3", port: 25), .direct)
+        XCTAssertEqual(link.route(source: app, host: "10.1.2.3", port: 443), .engine)
     }
 }
 
@@ -92,6 +143,43 @@ final class RuleTests: XCTestCase {
         XCTAssertEqual(r.target, "/a?x=5")
         XCTAssertEqual(JSONPath.values(r.body, key: "user.role"), ["admin"])
         XCTAssertEqual(JSONPath.values(r.body, key: "n.1"), ["7"])
+    }
+
+    func testTheHostHeaderAfterARedirect() {
+        func host(_ port: Int, _ to: String, _ toPort: Int?) -> String? {
+            var r = request
+            r.port = port
+            guard case .forward(let out) = RuleEngine.apply([.redirect(host: to, port: toPort)], to: r).0 else { return nil }
+            return out.headers.first("Host")
+        }
+        XCTAssertEqual(host(443, "a.test", nil), "a.test")
+        XCTAssertEqual(host(8443, "a.test", nil), "a.test:8443")
+        XCTAssertEqual(host(443, "::1", 8443), "[::1]:8443")
+        XCTAssertEqual(host(443, "[::1]", 8443), "[::1]:8443")
+    }
+
+    /// Rules are in force while they are typed in.
+    func testAnActionWithoutANameChangesNothing() {
+        let actions: [RuleAction] = [.setHeader(name: "", value: ""), .setCookie(name: " ", value: "1"), .setQuery(name: "", value: ""), .setMethod(""), .redirect(host: "", port: 80)]
+        guard case .forward(let r) = RuleEngine.apply(actions, to: request).0 else { return XCTFail() }
+        XCTAssertEqual(r, request)
+        let answer = EditableResponse(status: 200)
+        guard case .forward(let s) = RuleEngine.apply(actions, to: answer).0 else { return XCTFail() }
+        XCTAssertEqual(s, answer)
+    }
+
+    func testAFileThatIsGoneIsReported() {
+        let gone = "/nonexistent/body.json"
+        XCTAssertEqual(RuleEngine.apply([.setBodyFromFile(path: gone)], to: request).missing, ["file “\(gone)” to use"])
+        XCTAssertEqual(RuleEngine.apply([.respondWithFile(path: gone, status: 200)], to: EditableResponse(status: 200)).missing.count, 1)
+    }
+
+    func testReplacingKeepsTheByteOrderMark() {
+        let mark = Data([0xEF, 0xBB, 0xBF])
+        for (find, expected) in [("a", "xb"), ("none", "ab")] {
+            guard case .forward(let r) = RuleEngine.apply([.replaceInBody(find: find, with: "x", regex: true)], to: EditableResponse(status: 200, body: mark + Data("ab".utf8))).0 else { return XCTFail() }
+            XCTAssertEqual(r.body, mark + Data(expected.utf8))
+        }
     }
 
     func testJSONPaths() throws {
@@ -169,11 +257,24 @@ final class RuleTests: XCTestCase {
         XCTAssertTrue(found[2].isEncrypted && found[2].warnings(usedAt: .now).isEmpty)
         XCTAssertEqual(found[3].warnings(usedAt: .now).count, 2, "not signed, never expires")
         for no in ["", "a.b.c", "eyJub3QiOjF9.a.b", "eyJhbGciOjF9.e30.x", rfc + ".x"] { XCTAssertNil(WebToken(no), no) }
-        // Form bodies, and nothing of a token is left after redacting.
+        // Form bodies.
         var f = makeExchange()
         f.request.headers = [Header("Content-Type", "application/x-www-form-urlencoded")]
         XCTAssertEqual(WebToken.find(in: f, request: Data("assertion=\(rfc)&x=1".utf8), response: Data()).first?.places, ["Request body: assertion"])
-        for raw in [rfc, access, jwe] { XCTAssertEqual(Redactor.text("x_\(raw) y"), "x_\(Redactor.mark) y") }
+    }
+
+    func testAProfileCopiedByHandDoesNotTakeThePlaceOfTheSavedOne() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("profiles-\(UUID().uuidString)"), old = ProcessInfo.processInfo.environment["INSPECTOR_HOME"]
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        setenv("INSPECTOR_HOME", home.path, 1)
+        defer { if let old { setenv("INSPECTOR_HOME", old, 1) } else { unsetenv("INSPECTOR_HOME") }; try? FileManager.default.removeItem(at: home) }
+        var saved = Profile.starters[0]
+        saved.name = "Saved"
+        try ProfileStore.save(saved)
+        var copy = saved
+        copy.name = "Copy"
+        for name in ["0 copy.json", "zz copy.json"] { try ProfileStore.encode(copy).write(to: InspectorPaths.profiles.appendingPathComponent(name)) }
+        XCTAssertEqual(ProfileStore.load().map(\.name), ["Saved"])
     }
 
     /// After a crash of the program that set the system proxy, its guard puts the setting back; not when another copy took over.
@@ -220,17 +321,10 @@ final class RuleTests: XCTestCase {
         XCTAssertFalse(never)
     }
 
-    func testSecretsInFormsAndKnownTokensAreHidden() {
-        let slack = "xoxc-" + "000000000000-0000000000000-abcdefabcdef"
-        func part(_ head: String, _ value: String) -> String { "--B\r\nContent-Disposition: form-data; \(head)\r\n\r\n\(value)\r\n" }
-        let form = part("name=\"token\"", "first\r\nsecond") + part("name=\"channel\"", "C1") + part("name=\"password\"; filename=\"p\"\r\nContent-Type: text/plain", "hunter2") + part("name=\"note\"", "see \(slack)") + "--B--\r\n"
-        for type in ["multipart/form-data; boundary=B", nil] {
-            let out = String(decoding: Redactor.body(Data(form.utf8), contentType: type), as: UTF8.self)
-            for secret in ["first", "second", "hunter2", slack] { XCTAssertFalse(out.contains(secret), out) }
-            XCTAssertTrue(out.contains("C1") && out.contains("name=\"token\"") && out.hasSuffix("--B--\r\n"), out)
-        }
-        for known in [slack, "ghp_" + String(repeating: "a1", count: 18), "sk-ant-" + String(repeating: "b2", count: 20), "AKIA" + "ABCDEFGHIJKLMNOP"] { XCTAssertEqual(Redactor.text("a=\(known);"), "a=\(Redactor.mark);") }
-        for plain in ["task-list-of-things-to-do-today", "xoxo-hugs", "sk-short", "desk-aaaaaaaaaaaaaaaaaaaaaaaaaaa"] { XCTAssertEqual(Redactor.text(plain), plain) }
+    func testDelaysOfAnyLength() {
+        let r = EditableResponse(status: 200)
+        XCTAssertEqual(RuleEngine.apply([.delay(milliseconds: .max), .delay(milliseconds: .max)], to: r).delay, 3_600_000)
+        XCTAssertEqual(RuleEngine.apply([.delay(milliseconds: 5), .delay(milliseconds: -9), .delay(milliseconds: 7)], to: r).delay, 12)
     }
 
     func testSwitchingProfilesKeepsDevicesConnected() {
@@ -324,6 +418,42 @@ final class ContentTests: XCTestCase {
         XCTAssertFalse(ContentCoding.decode(gz.prefix(gz.count / 2), encoding: "gzip").isEmpty, "a cut body shows what arrived")
     }
 
+    func testABodyOfVeryManyPieces() {
+        let empty: [UInt8] = [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 3, 3, 0] + [UInt8](repeating: 0, count: 8)
+        let last = Data([0x1F, 0x8B, 8, 8, 0, 0, 0, 0, 0, 3, 0x61, 0]) + ContentCoding.deflateRaw(Data("the end".utf8)) + Data(count: 8)
+        let body = Data([[UInt8]](repeating: empty, count: 200_000).joined()) + last, start = Date()
+        XCTAssertEqual(ContentCoding.decode(body, encoding: "gzip"), Data("the end".utf8))
+        XCTAssertLessThan(Date().timeIntervalSince(start), 4, "the time grows with the size, not with its square")
+    }
+
+    func testASessionInUseIsNotDeleted() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("claim-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("a." + SessionStore.fileExtension), store = try SessionStore(url: url)
+        XCTAssertFalse(SessionLibrary.isInUse(url), "a window that only shows it")
+        store.claim()
+        XCTAssertTrue(SessionLibrary.isInUse(url))
+        XCTAssertThrowsError(try SessionLibrary.remove(url))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        store.close()
+        XCTAssertFalse(SessionLibrary.isInUse(url))
+        // Left behind by a program that crashed.
+        try Data().write(to: URL(fileURLWithPath: url.path + "-lock"))
+        XCTAssertFalse(SessionLibrary.isInUse(url))
+        try SessionLibrary.remove(url)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), [])
+    }
+
+    func testImpossibleTimesAndSizesOfADamagedFile() {
+        var e = makeExchange()
+        e.startedAt = Date(timeIntervalSinceReferenceDate: 1e300)
+        (e.request.bodySize, e.response.bodySize) = (.max, .max)
+        XCTAssertTrue(FilterEvaluator.matches(FilterQuery.parse("time:<60"), FilterSubject(e)))
+        XCTAssertTrue(FilterEvaluator.matches(FilterQuery.parse("size:>1"), FilterSubject(e)))
+        XCTAssertEqual(TrafficSummary.rows([e, e], by: .domain).first?.sent, .max)
+    }
+
     func testSensitiveData() {
         XCTAssertEqual(SensitiveData.scan("card 4111-1111-1111-1111"), ["Credit card"])
         XCTAssertEqual(SensitiveData.scan("card 4111-1111-1111-1112"), [])
@@ -382,35 +512,40 @@ final class StoreTests: XCTestCase {
         XCTAssertEqual(try s.search("Kyiv").count, 0)
     }
 
-    func testExportersRedact() throws {
+    func testExportersWriteEverythingAsItIs() throws {
         let s = try store()
         let all = try s.exchanges()
         for exporter in ExporterRegistry.all {
             let url = dir.appendingPathComponent("out-\(exporter.id)")
-            try exporter.export(ExporterRegistry.items(all, from: s, redact: true), to: url)
-            guard exporter.redacts else { continue }
+            try exporter.export(ExporterRegistry.items(all, from: s), to: url)
+            guard ["har", "jsonl", "curl"].contains(exporter.id) else { continue }
             let text = try String(contentsOf: url, encoding: .utf8)
-            for secret in ["secret-token", "hunter2", "token=abc"] { XCTAssertFalse(text.contains(secret), "\(exporter.id) leaks \(secret)") }
+            for secret in ["secret-token", "hunter2", "token=abc"] { XCTAssertTrue(text.contains(secret), "\(exporter.id) without \(secret)") }
         }
         let har = try JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent("out-har"))) as! [String: Any]
         XCTAssertEqual(((har["log"] as! [String: Any])["entries"] as! [Any]).count, 1, "mail is not HTTP")
         XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("out-files/notes.txt")), Data("secret notes".utf8))
         XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent("out-eml/Q4 план.eml").path))
-        let plain = dir.appendingPathComponent("plain.har")
-        try HARExporter().export(ExporterRegistry.items(all, from: s, redact: false), to: plain)
-        XCTAssertTrue(try String(contentsOf: plain, encoding: .utf8).contains("hunter2"))
         let into = try SessionStore(url: dir.appendingPathComponent("b.tisession"))
-        XCTAssertEqual(try HARImporter.load(plain, into: into), 1)
+        XCTAssertEqual(try HARImporter.load(dir.appendingPathComponent("out-har"), into: into), 1)
         XCTAssertEqual(try into.exchanges()[0].url, all[0].url)
     }
 
     func testCSVFormulaIsDefused() { XCTAssertEqual(CSVExporter.cell("=HYPERLINK(1,2)"), "\"'=HYPERLINK(1,2)\"") }
+    func testCSVCellsWithLineEndsAndAccents() {
+        XCTAssertEqual(CSVExporter.cell("a\r\nb"), "\"a\r\nb\"")
+        XCTAssertEqual(CSVExporter.cell("a,\u{301}\"\u{301}"), "\"a,\u{301}\"\"\u{301}\"")
+    }
 
     func testFileNamesFromTheNetworkStayInTheFolder() {
         var names = UniqueNames()
         XCTAssertEqual(names.next("../../etc/passwd"), "passwd")
         XCTAssertEqual(names.next("passwd"), "passwd 2")
         XCTAssertEqual(names.next(".."), "file")
+        XCTAssertEqual(names.next("a\r\nb.txt"), "a_b.txt")
+        let long = String(repeating: "नि", count: 200)
+        for name in [names.next(long + ".pdf"), names.next(long + ".pdf"), names.next(long, ext: "pdf"), names.next("a." + long)] { XCTAssertLessThan(name.utf16.count, 255) }
+        XCTAssertTrue(names.next(long + ".pdf").hasSuffix(".pdf"))
     }
 
     func testEncryptedArchive() throws {
@@ -493,6 +628,19 @@ final class PinningTests: XCTestCase {
         XCTAssertTrue(t.isBypassed(app: "A", host: "x.com"))
     }
 
+    /// Some apps open connections ahead of need and close those they did not use.
+    func testConnectionsSideBySideRefuseOnlyOnce() {
+        let clock = Clock(), t = PinningTracker { clock.time }
+        t.record(app: "A", host: "y.com", .accepted)
+        let began = t.time
+        for _ in 0..<3 { clock.time += 1; t.record(app: "A", host: "x.com", began: began, .refused("closed")) }
+        XCTAssertFalse(t.keepsRefusing(app: "A", host: "x.com"))
+        XCTAssertEqual(t.verdict(app: "A", host: "x.com", authorityTrusted: true), .unclear)
+        t.record(app: "A", host: "x.com", began: t.time, .refused("closed"))
+        XCTAssertTrue(t.keepsRefusing(app: "A", host: "x.com"), "tried again, and hung up again")
+        XCTAssertEqual(t.verdict(app: "A", host: "x.com", authorityTrusted: true), .likelyPinned)
+    }
+
     func testVerdicts() {
         let t = PinningTracker()
         t.record(app: "A", host: "x.com", .refused("unknown_ca"))
@@ -503,11 +651,6 @@ final class PinningTests: XCTestCase {
         t.record(app: "A", host: "z.com", .accepted)
         XCTAssertEqual(t.verdict(app: "A", host: "x.com", authorityTrusted: true), .likelyPinned)
         XCTAssertEqual(t.verdict(app: "A", host: "z.com", authorityTrusted: true), .intercepted)
-    }
-
-    func testTokensInAddressesInsideHeadersAreRedacted() {
-        let shown = Redactor.redact([Header("Location", "https://a.com/cb?code=c0de&state=1"), Header("Referer", "https://a.com/?access_token=t0ken"), Header("Accept", "*/*")])
-        XCTAssertEqual(shown.map(\.value), ["https://a.com/cb?code=\(Redactor.mark)&state=1", "https://a.com/?access_token=\(Redactor.mark)", "*/*"])
     }
 
     func testSummaryCountsPerGroup() {

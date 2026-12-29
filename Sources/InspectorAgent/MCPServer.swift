@@ -12,7 +12,7 @@ public final class MCPServer: Sendable {
 
     /// The answer to one message; nil when there is none to give.
     public func answer(_ line: Data) async -> Data? {
-        guard let message = try? JSONValue(parsing: line) else { return Self.failure(.null, -32700, "Not JSON") }
+        guard let message = try? JSONValue(parsing: line) else { return Self.failure(.null, -32700, "Not JSON, or nested too deeply") }
         // Several at once, as version 2025-03-26 allows.
         if let batch = message.array, !batch.isEmpty {
             var answers: [JSONValue] = []
@@ -80,18 +80,21 @@ public final class MCPServer: Sendable {
         func write(_ d: Data) { lock.withLock { try? FileHandle.standardOutput.write(contentsOf: d + [0x0A]) } }
     }
 
-    private static func lines(_ handle: FileHandle) -> AsyncStream<Data> {
+    static func lines(_ handle: FileHandle) -> AsyncStream<Data> {
         AsyncStream { c in
             Thread.detachNewThread {
                 var rest = Data()
                 while true {
                     let part = handle.availableData
                     if part.isEmpty { break }
-                    rest.append(part)
-                    while let end = rest.firstIndex(of: 0x0A) {
-                        c.yield(Data(rest[rest.startIndex..<end]))
-                        rest = Data(rest[(end + 1)...])
+                    // Only what is new is searched: a long message comes in thousands of parts.
+                    var new = part[...]
+                    while let end = new.firstIndex(of: 0x0A) {
+                        c.yield(rest + new[..<end])
+                        rest = Data()
+                        new = new[(end + 1)...]
                     }
+                    rest.append(new)
                 }
                 if !rest.isEmpty { c.yield(rest) }
                 c.finish()

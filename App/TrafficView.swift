@@ -52,11 +52,11 @@ struct TrafficView: View {
         }
         .alert("Comment", isPresented: Binding(get: { commenting != nil }, set: { if !$0 { commenting = nil } })) {
             TextField("Comment", text: $comment)
-            Button("Save") { if let id = commenting { traffic.annotate(id) { $0.comment = comment.isEmpty ? nil : comment } } }
+            Button("Save") { if let id = commenting { model.attempt { try traffic.annotate(id) { $0.comment = comment.isEmpty ? nil : comment } } } }
             Button("Cancel", role: .cancel) {}
         }
         .confirmationDialog("Delete all \(traffic.exchanges.count) recorded exchanges of this session?", isPresented: $confirmsClear) {
-            Button("Delete All", role: .destructive) { model.attempt { try traffic.clear() } }
+            Button("Delete All", role: .destructive) { model.attempt { try model.clear(traffic) } }
         } message: { Text("This cannot be undone. Choose New Session instead to keep them.") }
     }
 
@@ -137,9 +137,12 @@ struct TrafficView: View {
         if chosen.count == 1, let e = chosen.first {
             Button("Copy URL") { Pasteboard.copy(e.url) }
             if e.proto.isHTTP {
-                Button("Copy as cURL") { Pasteboard.copy(CurlExporter.command(e, body: traffic.store.body(e, .request))) }
-                Button("Send Again") { model.replay(e, body: traffic.store.body(e, .request)) }.disabled(model.engine == nil)
-                Button("Edit and Send…") { model.compose(model.editable(e, body: traffic.store.body(e, .request))); openWindow(id: "compose") }
+                // Sent again it would be another request, and nobody would notice.
+                let isCut = e.request.truncated
+                if isCut { Text("Cannot be sent again: only the beginning of its body was recorded") }
+                Button("Copy as cURL") { Pasteboard.copy(CurlExporter.command(e, body: traffic.store.body(e, .request))) }.disabled(isCut)
+                Button("Send Again") { model.replay(e, body: traffic.store.body(e, .request)) }.disabled(isCut || model.engine == nil)
+                Button("Edit and Send…") { model.compose(model.editable(e, body: traffic.store.body(e, .request))); openWindow(id: "compose") }.disabled(isCut)
             }
             Divider()
             Menu("Filter") {
@@ -150,8 +153,8 @@ struct TrafficView: View {
                 if let api = e.api {
                     Divider()
                     Button("Only \(api.format)") { traffic.query = "format:\"\(api.format)\"" }
-                    if let c = api.chain { Button("All of this \(api.format == "OAuth" ? "sign-in" : "stream")") { traffic.query = "chain:\"=\(c.replacingOccurrences(of: "\"", with: ""))\"" } }
-                    if let op = api.operation { Button("Only this operation") { traffic.query = "operation:\"=\(op.replacingOccurrences(of: "\"", with: ""))\"" } }
+                    if let c = api.chain { Button("All of this \(api.format == "OAuth" ? "sign-in" : "stream")") { traffic.query = "chain:\"=\(c.replacingOccurrences(of: "\"", with: "", options: .literal))\"" } }
+                    if let op = api.operation { Button("Only this operation") { traffic.query = "operation:\"=\(op.replacingOccurrences(of: "\"", with: "", options: .literal))\"" } }
                 }
                 Divider()
                 Button("This host is noise") { if !traffic.noise.hosts.contains(e.host) { traffic.noise.hosts.append(e.host) }; traffic.noise.hides = true }
@@ -163,7 +166,7 @@ struct TrafficView: View {
                 Button("Do not capture this host") { if !model.profile.scope.excludeHosts.contains(e.host) { model.profile.scope.excludeHosts.append(e.host) } }
             }
             Menu("Change") {
-                Button("Always answer with this response") { model.makeRule(.answer, from: e, store: traffic.store) }.disabled(!e.proto.isHTTP || e.status == nil)
+                Button("Always answer with this response") { model.makeRule(.answer, from: e, store: traffic.store) }.disabled(!e.proto.isHTTP || e.status == nil || e.response.truncated)
                 Button("Change requests like this…") { model.makeRule(.request, from: e, store: traffic.store) }
                 Button("Change responses like this…") { model.makeRule(.response, from: e, store: traffic.store) }
                 Button("Block requests like this") { model.makeRule(.block, from: e, store: traffic.store) }
@@ -174,8 +177,8 @@ struct TrafficView: View {
         }
         if chosen.count == 2 { Button("Compare") { comparison = Comparison(a: chosen[0], b: chosen[1]) } }
         if !chosen.isEmpty {
-            Button(chosen.allSatisfy(\.flagged) ? "Remove Flag" : "Flag") { let on = !chosen.allSatisfy(\.flagged); chosen.forEach { e in traffic.annotate(e.id) { $0.flagged = on } } }
-            Button("Delete", role: .destructive) { traffic.delete(ids) }
+            Button(chosen.allSatisfy(\.flagged) ? "Remove Flag" : "Flag") { let on = !chosen.allSatisfy(\.flagged); model.attempt { try traffic.annotate(chosen.map(\.id)) { $0.flagged = on } } }
+            Button("Delete", role: .destructive) { model.attempt { try traffic.delete(ids) } }
         }
     }
 }
@@ -210,7 +213,7 @@ private struct NoiseMenu: View {
 
 extension Exchange {
     var sortStatus: Int { status ?? 0 }
-    var totalSize: Int { request.bodySize + response.bodySize }
+    var totalSize: Int { request.bodySize.capped(plus: response.bodySize) }
     var sortDuration: Double { duration ?? 0 }
     var shownTarget: String { mail.map { $0.subject.isEmpty ? "(no subject)" : $0.subject } ?? api?.operation.map { proto == .dns || target.isEmpty ? $0 : "\($0)  ·  \(target)" } ?? target }
     var shownType: String {
@@ -283,7 +286,7 @@ struct DiffText: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(lines) { l in
-                    Text((l.kind == .same ? "  " : l.kind == .added ? "+ " : "− ") + l.text).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                    Text((l.kind == .same ? "  " : l.kind == .added ? "+ " : l.kind == .removed ? "− " : "… ") + l.text).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(l.kind == .added ? Color.green.opacity(0.18) : l.kind == .removed ? .red.opacity(0.18) : .clear)
                 }

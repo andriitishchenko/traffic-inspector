@@ -132,14 +132,14 @@ def one(list_, kind):
 
 def offer(proto, spi, group=None):
     def t(kind, id_, bits=None): return bytes([kind, 0]) + struct.pack(">H", id_) + (struct.pack(">HH", 0x800E, bits) if bits else b"")
-    # First what the server cannot do, as real clients offer old things too.
+    # First what the server cannot do: old things, and a second key agreement (RFC 9370).
     def proposal(n, last, items):
         body = b"".join(struct.pack(">BBH", 3 if i + 1 < len(items) else 0, 0, 4 + len(x)) + x for i, x in enumerate(items))
         return struct.pack(">BBHBBBB", 0 if last else 2, 0, 8 + len(spi) + len(body), n, proto, len(spi), len(items)) + spi + body
     good = [t(1, 20, 256)] if GCM else [t(1, 12, 256), t(3, 12)]
     good += [t(2, 5)] if proto == 1 else [t(5, 0)]
     if group: good += [t(4, 14), t(4, group)]
-    return proposal(1, False, [t(1, 3), t(3, 2)] + ([t(2, 2), t(4, 2)] if proto == 1 else [t(5, 0)])) + proposal(2, True, good)
+    return proposal(1, False, [t(1, 3), t(3, 2)] + ([t(2, 2), t(4, 2)] if proto == 1 else [t(5, 0)])) + proposal(2, False, good + [t(6, 36)]) + proposal(3, True, good)
 
 
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(2)
@@ -172,7 +172,7 @@ class IKE:
 
 class ESP:
     def __init__(self, own, reply, d, seed):
-        sa = one(reply, 33); assert sa[4] == 2 and sa[5] == 3, "wrong proposal"
+        sa = one(reply, 33); assert sa[4] == 3 and sa[5] == 3, "wrong proposal"
         self.own, self.their, self.n = own, sa[8:12], 0
         ei, ai, er, ar = cut(plus(d, seed, 2 * KEY + 2 * AUTH), KEY, AUTH, KEY, AUTH)
         self.tx, self.rx = Cipher(ei, ai), Cipher(er, ar)
@@ -224,6 +224,10 @@ for step in c["do"]:
     elif step == "repeat":
         # The same question again gets the same answer; the same packet again gets none.
         s.settimeout(2); ike.ask(37, []); before = ike.raw; s.sendto(bytes(4) + ike.sent, ("127.0.0.1", c["nat"])); out["repeated"] = ike.read() == before
+        # A router gave the device another port meanwhile: the answer comes to where the question came from.
+        moved = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); moved.settimeout(1); moved.sendto(bytes(4) + ike.sent, ("127.0.0.1", c["nat"]))
+        try: out["moved"] = moved.recv(4096)[4:] == before
+        except socket.timeout: out["moved"] = False; ike.read()
         ping = b"\x08\0\0\0\0\1\0\1abcd"; ping = ping[:2] + struct.pack(">H", tunnel.checksum(ping)) + ping[4:]
         head = struct.pack(">BBHHHBBH", 0x45, 0, 32, 0, 0, 64, 1, 0) + address + bytes([9, 9, 9, 9])
         esp.send(head[:10] + struct.pack(">H", tunnel.checksum(head)) + head[12:] + ping); esp.take()

@@ -25,7 +25,12 @@ extension AppModel {
         switch (scope.mode, include) {
         case (.all, true): break
         case (.all, false): scope.mode = .allExcept; scope.apps = [rule]
-        case (.selected, true), (.allExcept, false): if let listed { scope.apps[listed].enabled = true } else { scope.apps.append(rule) }
+        case (.allExcept, false):
+            // All of it, also when only some of its hosts or ports were left out.
+            if let listed { scope.apps[listed].enabled = true; scope.apps[listed].hosts = []; scope.apps[listed].ports = [] } else { scope.apps.append(rule) }
+        case (.selected, true):
+            // The same the other way round.
+            if let listed { scope.apps[listed].enabled = true; scope.apps[listed].hosts = []; scope.apps[listed].ports = [] } else { scope.apps.append(rule) }
         case (.selected, false), (.allExcept, true):
             if keepMode { scope.apps.append(rule) } else { scope.apps.removeAll { $0.matches(s) } }
         }
@@ -48,7 +53,8 @@ extension AppModel {
     enum RuleKind { case answer, request, response, block }
 
     private func like(_ e: Exchange) -> FilterNode {
-        if let mail = e.mail { return .all([.condition(FilterCondition(.host, .equals, e.host)), .condition(FilterCondition(.mailSubject, .contains, mail.subject))]) }
+        // Nothing contains an empty text.
+        if let mail = e.mail { return .all([.condition(FilterCondition(.host, .equals, e.host)), .condition(FilterCondition(.mailSubject, mail.subject.isEmpty ? .equals : .contains, mail.subject))]) }
         return .all([.condition(FilterCondition(.host, .equals, e.host)), .condition(FilterCondition(.path, .equals, e.path)), .condition(FilterCondition(.method, .equals, e.method))])
     }
 
@@ -60,7 +66,9 @@ extension AppModel {
             let body = store.body(e, .response), status = e.status ?? 200
             let type = e.response.contentType ?? "application/octet-stream"
             if let text = TextDecoding.string(body, contentType: type) ?? (body.isEmpty ? "" : nil) {
-                r = Rule(name: "Answer \(place)", filter: like(e), actions: [.respond(status: status, contentType: type, body: text)])
+                // The rule sends UTF-8, whatever the server used.
+                let sent = type.range(of: "charset", options: .caseInsensitive) == nil ? type : (type.split(separator: ";").first.map(String.init) ?? type) + "; charset=utf-8"
+                r = Rule(name: "Answer \(place)", filter: like(e), actions: [.respond(status: status, contentType: sent, body: text)])
             } else {
                 // Not text: the answer goes to a file that the rule reads.
                 let folder = InspectorPaths.root.appendingPathComponent("Answers")

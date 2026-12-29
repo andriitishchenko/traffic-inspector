@@ -28,6 +28,65 @@ final class PresentationTests: XCTestCase {
         XCTAssertEqual(Set(lines.map(\.id)).count, lines.count)
     }
 
+    /// A difference far down in long texts was not shown, without a word.
+    func testADifferenceFarDownIsFound() {
+        let long = (0..<8000).map { "line \($0)" }
+        var other = long
+        other[7000] = "changed"
+        let lines = TextDiff.lines(long.joined(separator: "\n"), other.joined(separator: "\n"))
+        XCTAssertEqual(lines.filter { $0.kind == .removed }.map(\.text), ["line 7000"])
+        XCTAssertEqual(lines.filter { $0.kind == .added }.map(\.text), ["changed"])
+        XCTAssertEqual(lines.filter { $0.kind == .cut }.map(\.text), ["2000 equal lines"])
+        XCTAssertEqual(Set(lines.map(\.id)).count, lines.count)
+        let cut = TextDiff.lines("a\nb\nc\nd\nz", "1\n2\n3\nz", limit: 2)
+        XCTAssertEqual(cut.map(\.kind), [.removed, .removed, .added, .added, .cut, .same])
+        XCTAssertEqual(cut[4].text, "2 more lines, which were not compared")
+        XCTAssertEqual(TextDiff.lines("a\na", "a").map(\.kind), [.same, .removed])
+        XCTAssertEqual(TextDiff.lines("", "").map(\.kind), [.same])
+    }
+
+    func testTheNameOfABadNetworkIsWhatIsInForce() {
+        var c = NetworkConditions.presets[0]
+        (c.enabled, c.scope) = (true, FilterQuery.parse("host:a.test"))
+        XCTAssertEqual(c.label, "3G")
+        c.latencyMS = 1
+        XCTAssertEqual(c.label, "Custom")
+        var own = NetworkConditions()
+        (own.enabled, own.latencyMS) = (true, 5)
+        XCTAssertEqual(own.label, "Custom", "not Off")
+    }
+
+    /// Typed, or from an imported profile: whatever they are, they must not end the program.
+    func testNumbersWithoutMeasure() {
+        let r = EditableRequest(method: "GET", scheme: "http", host: "a.test", port: 80, target: "/", headers: [], body: Data())
+        XCTAssertEqual(RuleEngine.apply([.delay(milliseconds: .max), .delay(milliseconds: .max)], to: r).delay, 3_600_000)
+        XCTAssertEqual(RuleEngine.apply([.delay(milliseconds: .min), .delay(milliseconds: 5), .delay(milliseconds: 6)], to: r).delay, 11)
+        XCTAssertEqual(RuleEngine.apply([.delay(milliseconds: .max), .delay(milliseconds: .max)], to: EditableResponse(status: 200)).delay, 3_600_000)
+        var s = StorageSettings()
+        XCTAssertEqual(s.maxBody, 64 << 20)
+        for (mb, bytes) in [(Int.max, 1024 << 20), (0, 1 << 20), (-5, 1 << 20)] { s.maxBodyMB = mb; XCTAssertEqual(s.maxBody, bytes) }
+    }
+
+    /// Rules are in force while a status is still being typed in.
+    func testTheFirstDigitsOfAStatusDoNothing() {
+        let r = EditableRequest(method: "GET", scheme: "http", host: "a.test", port: 80, target: "/", headers: [], body: Data())
+        for (status, isWhole) in [(4, false), (40, false), (404, true), (4040, false), (-1, false)] {
+            var answered = false
+            if case .respond = RuleEngine.apply([.respond(status: status, contentType: "text/plain", body: "x")], to: r).0 { answered = true }
+            XCTAssertEqual(answered, isWhole, "\(status)")
+            guard case .forward(let made) = RuleEngine.apply([.setStatus(status)], to: EditableResponse(status: 200)).0 else { return XCTFail() }
+            XCTAssertEqual(made.status, isWhole ? status : 200)
+        }
+    }
+
+    func testANewReversePortIsNotOneOfThoseThere() {
+        var i = IngressSettings()
+        XCTAssertEqual(i.freeReversePort, 9000)
+        i.proxyPort = 9000
+        i.reversePorts = [ReversePort(localPort: 9001, host: "a.test", port: 443)]
+        XCTAssertEqual(i.freeReversePort, 9002)
+    }
+
     func testProtobufAndHex() throws {
         // { 1: 150, 2: "testing" }
         let message = Data([0x08, 0x96, 0x01, 0x12, 0x07] + Array("testing".utf8))
@@ -35,12 +94,59 @@ final class PresentationTests: XCTestCase {
         XCTAssertTrue(text.contains("150") && text.contains("testing"), text)
         XCTAssertNil(Protobuf.describe(message.dropLast(3)), "a cut message is not a message")
         XCTAssertNil(Protobuf.describe(Data([0xFF, 0xFF, 0xFF])))
+        // { 2: { 1: "550e…" } }: the length of the inner text is a printable character.
+        let id = "550e8400-e29b-41d4-a716-446655440000"
+        XCTAssertEqual(Protobuf.describe(Data([0x12, 38, 0x0A, 36]) + Data(id.utf8)), "2 {\n  1: \"\(id)\"\n}")
+        XCTAssertEqual(Protobuf.describe(Data([0x12, 4]) + Data("\nabc".utf8)), "2: \"\nabc\"")
         let framed = Data([0, 0, 0, 0, UInt8(message.count)]) + message
         XCTAssertTrue(try XCTUnwrap(Protobuf.describeGRPC(framed)).contains("testing"))
+        let cut = try XCTUnwrap(Protobuf.describeGRPC(framed + framed.dropLast()))
+        XCTAssertTrue(cut.contains("testing") && cut.contains("message 2 is cut"), cut)
+        XCTAssertNil(Protobuf.describeGRPC(framed.dropLast()))
         let hex = HexDump.text(Data("0123456789abcdefXYZ".utf8))
         XCTAssertEqual(hex.split(separator: "\n").count, 2)
         XCTAssertTrue(hex.contains("30 31") && hex.contains("XYZ"), hex)
         XCTAssertEqual(HexDump.text(Data("slice".utf8).dropFirst(2)), HexDump.text(Data("ice".utf8)))
+    }
+}
+
+/// Stands in for `networksetup`, with its state in a folder. The setting of this Mac stays as it is.
+final class FakeNetworkSetup {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent("proxy-\(UUID().uuidString)")
+    private let old = ProcessInfo.processInfo.environment["INSPECTOR_HOME"], oldTool = SystemProxy.tool.value
+    init(services: [String]) throws {
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        try write("services", services.joined(separator: "\n") + "\n")
+        try write("tool", #"""
+        #!/bin/sh
+        H=$(dirname "$0")
+        if [ "$1" = -listallnetworkservices ]; then echo "An asterisk (*) denotes that a network service is disabled."; exec cat "$H/services"; fi
+        grep -qxF -e "$2" -e "*$2" "$H/services" || { echo "$2 is not a recognized network service."; exit 4; }
+        k=${1#-?et}; f="$H/$2.${k%state}"
+        [ -f "$f" ] || printf 'Enabled: No\nServer: \nPort: 0\n' > "$f"
+        case "$1" in
+        -get*) cat "$f";;
+        *) if [ -f "$H/broken" ]; then echo broken; exit 1; fi
+           case "$1" in
+           *state) v=No; [ "$3" = on ] && v=Yes; r=$(sed 1d "$f"); printf 'Enabled: %s\n%s\n' $v "$r" > "$f";;
+           *) printf 'Enabled: Yes\nServer: %s\nPort: %s\n' "$3" "$4" > "$f";;
+           esac;;
+        esac
+        """#)
+        chmod(home.appendingPathComponent("tool").path, 0o700)
+        SystemProxy.tool.value = home.appendingPathComponent("tool").path
+        setenv("INSPECTOR_HOME", home.path, 1)
+    }
+    func write(_ name: String, _ text: String) throws { try Data(text.utf8).write(to: home.appendingPathComponent(name)) }
+    func set(_ service: String, _ kind: String, port: Int) throws { try write("\(service).\(kind)", "Enabled: Yes\nServer: 127.0.0.1\nPort: \(port)\n") }
+    /// Ports of the proxies that are on, by service.
+    func on() throws -> [String: [Int]] {
+        Dictionary(uniqueKeysWithValues: try SystemProxy.read().map { ($0.name, [$0.web, $0.secure, $0.socks!].filter(\.enabled).map(\.port)) }).filter { !$0.value.isEmpty }
+    }
+    func end() {
+        SystemProxy.tool.value = oldTool
+        if let old { setenv("INSPECTOR_HOME", old, 1) } else { unsetenv("INSPECTOR_HOME") }
+        try? FileManager.default.removeItem(at: home)
     }
 }
 
@@ -66,6 +172,141 @@ final class SystemSettingsTests: XCTestCase {
         let ours = SystemProxy.Setting(enabled: true, server: "127.0.0.1", port: 8899)
         XCTAssertEqual(SystemProxy.commands("Wi-Fi", web: ours, secure: ours, socks: ours).suffix(2),
                        [["-setsocksfirewallproxy", "Wi-Fi", "127.0.0.1", "8899"], ["-setsocksfirewallproxystate", "Wi-Fi", "on"]])
+    }
+
+    func testTheProxySettingIsPutBack() throws {
+        let mac = try FakeNetworkSetup(services: ["Wi-Fi", "LAN", "*Old"])
+        defer { mac.end() }
+        try mac.set("LAN", "webproxy", port: 3128)
+        let before = try SystemProxy.read()
+        try SystemProxy.turnOn(port: 8899)
+        XCTAssertEqual(try mac.on(), ["Wi-Fi": [8899, 8899, 8899], "LAN": [8899, 8899, 8899]])
+        try SystemProxy.turnOn(port: 8900)
+        try SystemProxy.restoreOwn()
+        XCTAssertEqual(try SystemProxy.read(), before)
+        XCTAssertFalse(SystemProxy.isOn)
+    }
+
+    func testAProxyThatLostItsPasswordIsReported() throws {
+        let mac = try FakeNetworkSetup(services: ["Wi-Fi", "LAN"])
+        defer { mac.end() }
+        let old = "Enabled: Yes\nServer: proxy.test\nPort: 3128\nAuthenticated Proxy Enabled: 1\n"
+        XCTAssertEqual(SystemProxy.parse(old).authenticated, true)
+        try mac.write("LAN.webproxy", old)
+        try SystemProxy.turnOn(port: 8899)
+        XCTAssertThrowsError(try SystemProxy.restoreOwn()) { XCTAssertTrue($0.localizedDescription.contains("“LAN”") && !$0.localizedDescription.contains("Wi-Fi"), "\($0)") }
+        XCTAssertFalse(SystemProxy.isOn, "all the rest is back")
+        XCTAssertEqual(try mac.on(), ["LAN": [3128]])
+        XCTAssertNoThrow(try SystemProxy.restoreOwn(), "said once")
+    }
+
+    /// The user's own local proxy must not hide that ours stayed on.
+    func testAProxyThatStayedOnIsNoticedBesideAnotherLocalOne() throws {
+        let mac = try FakeNetworkSetup(services: ["Wi-Fi"])
+        defer { mac.end() }
+        try mac.set("Wi-Fi", "webproxy", port: 7890)
+        try SystemProxy.turnOn(port: 8899)
+        try mac.write("broken", "")
+        XCTAssertThrowsError(try SystemProxy.restoreOwn())
+        XCTAssertTrue(SystemProxy.isOn, "the old setting is still needed")
+        try FileManager.default.removeItem(at: mac.home.appendingPathComponent("broken"))
+        try SystemProxy.restoreOwn()
+        XCTAssertEqual(try mac.on(), ["Wi-Fi": [7890]])
+    }
+
+    func testAServiceThatCameMeanwhileMayHaveAProxyOfItsOwn() throws {
+        let mac = try FakeNetworkSetup(services: ["Wi-Fi"])
+        defer { mac.end() }
+        try SystemProxy.turnOn(port: 8899)
+        try mac.write("services", "Wi-Fi\nVPN\n")
+        try mac.set("VPN", "webproxy", port: 7890)
+        XCTAssertNoThrow(try SystemProxy.restoreOwn())
+        XCTAssertFalse(SystemProxy.isOn)
+        XCTAssertEqual(try mac.on(), ["VPN": [7890]])
+        // One that has our address was renamed.
+        try SystemProxy.turnOn(port: 8899)
+        try mac.write("services", "Home\n")
+        try mac.set("Home", "webproxy", port: 8899)
+        XCTAssertThrowsError(try SystemProxy.restoreOwn())
+    }
+
+    func testANewPortReachesTheOtherServicesWhenOneIsGone() throws {
+        let mac = try FakeNetworkSetup(services: ["USB", "Wi-Fi"])
+        defer { mac.end() }
+        try SystemProxy.turnOn(port: 8899)
+        try mac.write("services", "Wi-Fi\n")
+        XCTAssertNoThrow(try SystemProxy.turnOn(port: 8900))
+        XCTAssertEqual(try mac.on(), ["Wi-Fi": [8900, 8900, 8900]])
+        try SystemProxy.restoreOwn()
+        XCTAssertEqual(try mac.on(), [:])
+    }
+
+    /// After a restart of the Mac the number of the crashed program belongs to another one.
+    func testAnotherProgramWithTheOwnersNumberIsNotTheOwner() throws {
+        let mac = try FakeNetworkSetup(services: ["Wi-Fi"])
+        defer { mac.end() }
+        try mac.write("system-proxy-before.json", "[]")
+        let owner = mac.home.appendingPathComponent("system-proxy-owner")
+        try mac.write("system-proxy-owner", "1")
+        XCTAssertFalse(SystemProxy.isLeftBehind)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_000_000_000)], ofItemAtPath: owner.path)
+        XCTAssertTrue(SystemProxy.isLeftBehind)
+    }
+
+    /// Killed, but its parent has not asked how it ended: such a program still has its number.
+    func testTheGuardDoesNotWaitForTheParentOfACrashedProgram() throws {
+        let mac = try FakeNetworkSetup(services: ["Wi-Fi"])
+        defer { mac.end() }
+        var pid: pid_t = 0
+        let arguments: [UnsafeMutablePointer<CChar>?] = [strdup("/usr/bin/true"), nil]
+        defer { arguments.forEach { free($0) } }
+        XCTAssertEqual(posix_spawn(&pid, "/usr/bin/true", nil, nil, arguments, nil), 0)
+        defer { var status: Int32 = 0; waitpid(pid, &status, 0) }
+        try mac.write("system-proxy-before.json", "[]")
+        try mac.write("system-proxy-owner", String(pid))
+        let done = expectation(description: "put back")
+        DispatchQueue.global().async { [pid] in try? SystemProxy.guardProcess(pid) { _ in done.fulfill() } }
+        wait(for: [done], timeout: 3)
+        XCTAssertTrue(SystemProxy.isLeftBehind)
+    }
+
+    /// Tools must not read what is meant for us, such as the messages of an MCP client.
+    func testAToolDoesNotGetOurInput() throws {
+        let ours = Pipe(), saved = dup(0)
+        defer { dup2(saved, 0); close(saved) }
+        dup2(ours.fileHandleForReading.fileDescriptor, 0)
+        try ours.fileHandleForWriting.write(contentsOf: Data("message".utf8))
+        try ours.fileHandleForWriting.close()
+        XCTAssertEqual(try Shell.run("/bin/cat", []), "")
+    }
+
+    /// The scripts themselves, with stand-ins for the programs that change the kernel.
+    func testKernelLossIsNotSaidToBeOnWhenItIsNot() throws {
+        let mac = try FakeNetworkSetup(services: [])
+        defer { mac.end() }
+        for name in ["pfctl", "dnctl"] {
+            try mac.write(name, "#!/bin/sh\necho \"\(name) $*\" >> '\(mac.home.path)/log'\n[ \"$1\" != -E ] || cat '\(mac.home.path)/answer'\nexit 0\n")
+            chmod(mac.home.appendingPathComponent(name).path, 0o700)
+        }
+        func run(_ script: String) throws {
+            let safe = script.replacingOccurrences(of: "/sbin/pfctl", with: mac.home.path + "/pfctl").replacingOccurrences(of: "/usr/sbin/dnctl", with: mac.home.path + "/dnctl")
+                .replacingOccurrences(of: "/var/run/", with: mac.home.path + "/")
+            XCTAssertFalse(safe.contains("/sbin/") || safe.contains("/var/run/"))
+            try Shell.run("/bin/sh", ["-c", safe])
+        }
+        let token = mac.home.appendingPathComponent("traffic-inspector-pf.token"), on = KernelLoss.onScript(lossPercent: 5, latencyMS: 0, kbps: 0, ports: [])
+        try mac.write("answer", "pf enabled\nToken : 123\n")
+        try run(on)
+        XCTAssertEqual(try String(contentsOf: token, encoding: .utf8), "123\n")
+        try run(KernelLoss.offScript)
+        XCTAssertTrue(try String(contentsOf: mac.home.appendingPathComponent("log"), encoding: .utf8).contains("pfctl -X 123"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: token.path))
+        try mac.write("answer", "no\n")
+        XCTAssertThrowsError(try run(on))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: token.path))
+        try mac.write(token.lastPathComponent, "")
+        try run(KernelLoss.offScript)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: token.path))
     }
 
     func testKernelLossScript() {

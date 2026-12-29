@@ -69,23 +69,25 @@ public enum ContentCoding {
             guard status == Z_STREAM_END else { return out.isEmpty ? nil : out }
             // Checksum and length come after each piece.
             let next = bytes.count - left + 8
-            guard next < bytes.count, out.count < limit, let head = gzipHeaderLength(Data(bytes[next...])) else { return out }
+            guard next < bytes.count, out.count < limit, let head = gzipHeaderLength(bytes, from: next) else { return out }
             start = next + head
         }
     }
 
-    private static func gzipHeaderLength(_ data: Data) -> Int? {
-        let d = [UInt8](data.prefix(64 * 1024))
-        guard d.count > 18, d[0] == 0x1F, d[1] == 0x8B, d[2] == 8 else { return nil }
-        let flags = d[3]
+    /// Copies nothing: a body may have very many pieces.
+    private static func gzipHeaderLength(_ data: Data, from start: Int = 0) -> Int? {
+        let first = data.startIndex + start, count = min(data.count - start, 64 * 1024)
+        func d(_ i: Int) -> UInt8 { data[first + i] }
+        guard count > 18, d(0) == 0x1F, d(1) == 0x8B, d(2) == 8 else { return nil }
+        let flags = d(3)
         var i = 10
-        if flags & 4 != 0 { i += 2 + Int(d[10]) + Int(d[11]) << 8 }
+        if flags & 4 != 0 { i += 2 + Int(d(10)) + Int(d(11)) << 8 }
         for bit in [UInt8(8), 16] where flags & bit != 0 {
-            while i < d.count, d[i] != 0 { i += 1 }
+            while i < count, d(i) != 0 { i += 1 }
             i += 1
         }
         if flags & 2 != 0 { i += 2 }
-        return i < data.count ? i : nil
+        return i < count ? i : nil
     }
 
     /// Streaming inflate that keeps what it got when the input is cut short.
@@ -134,12 +136,28 @@ public enum ContentCoding {
 public enum TextDecoding {
     /// Text to read: JSON and XML indented. Nil when it is not text.
     public static func pretty(_ d: Data, contentType: String? = nil) -> String? {
-        if let object = try? JSONSerialization.jsonObject(with: d, options: .fragmentsAllowed), !(object is String),
-           let out = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes, .fragmentsAllowed]) {
-            return String(decoding: out, as: UTF8.self)
+        if let object = JSONValue.objects(d, .fragmentsAllowed), !(object is String) {
+            if let out = JSONPath.pretty(d) { return out }
+            // In another encoding than UTF-8.
+            if let out = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes, .fragmentsAllowed]) {
+                return String(decoding: out, as: UTF8.self)
+            }
         }
         if contentType?.lowercased().contains("html") != true, let xml = XML.pretty(d) { return xml }
-        return string(d, contentType: contentType)
+        return string(d, contentType: contentType) ?? string(uncut(d), contentType: contentType)
+    }
+
+    /// Less a character of UTF-8 of which only the first bytes came: a body cut short is still text.
+    private static func uncut(_ d: Data) -> Data {
+        // In a few bytes it is more likely that they are no text.
+        guard d.count > 16, let i = d.suffix(3).lastIndex(where: { $0 >= 0xC0 }) else { return d }
+        return d.endIndex - i < (d[i] >= 0xF0 ? 4 : d[i] >= 0xE0 ? 3 : 2) ? d[..<i] : d
+    }
+
+    /// Whether the first `limit` bytes are text, wherever they are cut.
+    public static func isText(_ data: Data, contentType: String?, limit: Int) -> Bool {
+        let start = data.prefix(limit)
+        return string(start, contentType: contentType) != nil || string(uncut(start), contentType: contentType) != nil
     }
 
     /// The first `limit` bytes, less a character of UTF-8 that would be cut in two: the rest would then not pass for text.
@@ -168,22 +186,51 @@ public enum TextDecoding {
     /// `name="value"` of a header like Content-Type or Content-Disposition.
     public static func parameter(_ name: String, in header: String?) -> String? {
         guard let header else { return nil }
-        var parts: [String] = [], current = "", quoted = false
+        var parts: [String] = [], current = "", quoted = false, escaped = false
         for c in header {
-            if c == "\"" { quoted.toggle() }
+            if c == "\"", !escaped { quoted.toggle() }
+            escaped = quoted && !escaped && c == "\\"
             if c == ";", !quoted { parts.append(current); current = "" } else { current.append(c) }
         }
         parts.append(current)
+        var plain: String?, pieces: [Int: (value: String, encoded: Bool)] = [:]
         for part in parts.dropFirst() {
             let pair = part.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
             guard pair.count == 2 else { continue }
-            let value = pair[1].trimmingCharacters(in: CharacterSet(charactersIn: "\""))
-            if pair[0].lowercased() == name { return value }
-            if pair[0].lowercased() == name + "*" {
-                return value.components(separatedBy: "''").last?.removingPercentEncoding
+            let key = pair[0].lowercased()
+            var value = pair[1].trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            if pair[1].contains("\\\""), pair[1].count > 1, pair[1].first == "\"", pair[1].last == "\"" {
+                value = pair[1].dropFirst().dropLast().replacingOccurrences(of: #"\\(["\\])"#, with: "$1", options: .regularExpression)
             }
+            if key == name { plain = plain ?? value; continue }
+            // `name*`, or a long value in pieces: `name*0`, `name*1*` and so on. A star at the end: percent-encoded.
+            guard key.hasPrefix(name + "*") else { continue }
+            let rest = key.dropFirst(name.count + 1), encoded = rest.isEmpty || rest.hasSuffix("*")
+            if let n = rest.isEmpty ? 0 : Int(encoded ? rest.dropLast() : rest), pieces[n] == nil { pieces[n] = (value, encoded) }
         }
-        return nil
+        // It says more than the plain one, which is there for old programs.
+        guard let first = pieces[0] else { return plain }
+        var charset = "utf-8", bytes = Data(), n = 0
+        while let (written, encoded) = pieces[n] {
+            var value = written
+            if n == 0, first.encoded {
+                let named = value.split(separator: "'", maxSplits: 2, omittingEmptySubsequences: false)
+                if named.count == 3 { charset = String(named[0]); value = String(named[2]) }
+            }
+            bytes += encoded ? percentDecoded(value) : Data(value.utf8)
+            n += 1
+        }
+        return string(bytes, contentType: "text/plain; charset=\(charset)") ?? plain ?? String(decoding: bytes, as: UTF8.self)
+    }
+
+    private static func percentDecoded(_ text: String) -> Data {
+        let b = [UInt8](text.utf8)
+        var out = Data(), i = 0
+        while i < b.count {
+            if b[i] == 0x25, i + 2 < b.count, b[i + 1] != 0x2B, b[i + 1] != 0x2D, let byte = UInt8(String(decoding: b[(i + 1)...(i + 2)], as: UTF8.self), radix: 16) { out.append(byte); i += 3 }
+            else { out.append(b[i]); i += 1 }
+        }
+        return out
     }
 }
 
@@ -241,7 +288,7 @@ public enum MIME {
         }
         let body: Data
         switch headers.first("Content-Transfer-Encoding")?.lowercased().trimmingCharacters(in: .whitespaces) {
-        case "base64": body = Data(base64Encoded: rawBody, options: .ignoreUnknownCharacters) ?? rawBody
+        case "base64": body = base64(rawBody) ?? rawBody
         case "quoted-printable": body = quotedPrintable(rawBody)
         default: body = rawBody
         }
@@ -251,19 +298,30 @@ public enum MIME {
         return MIMEPart(headers: headers, body: body, children: [])
     }
 
+    /// Also without the padding at the end, or cut short.
+    private static func base64(_ d: Data) -> Data? {
+        if let whole = Data(base64Encoded: d, options: .ignoreUnknownCharacters) { return whole }
+        var b = d.filter { ![0x20, 0x09, 0x0D, 0x0A].contains($0) }
+        if b.count % 4 == 1 { b.removeLast() }
+        // Fails when anything else is in it.
+        return Data(base64Encoded: b + Data(repeating: 0x3D, count: (4 - b.count % 4) % 4))
+    }
+
     public static func splitHead(_ data: Data) -> (headers: [Header], body: Data) {
         let data = Data(data)
         var end = data.endIndex, bodyStart = data.endIndex
-        if data.starts(with: Data("\r\n".utf8)) { return ([], data.dropFirst(2)) }
+        if data.starts(with: Data("\r\n".utf8)) { return ([], Data(data.dropFirst(2))) }
+        if data.first == 0x0A { return ([], Data(data.dropFirst())) }
         if let r = data.range(of: Data("\r\n\r\n".utf8)) { end = r.lowerBound; bodyStart = r.upperBound }
-        else if let r = data.range(of: Data("\n\n".utf8)) { end = r.lowerBound; bodyStart = r.upperBound }
+        // The first empty line counts: the body may have the other kind of line ends.
+        if let r = data.range(of: Data("\n\n".utf8), in: data.startIndex..<end) { end = r.lowerBound; bodyStart = r.upperBound }
         let text = String(decoding: data[data.startIndex..<end], as: UTF8.self).replacingOccurrences(of: "\r\n", with: "\n")
         return (headerFields(text), Data(data[bodyStart...]))
     }
 
     public static func headerFields(_ text: String) -> [Header] {
         var headers: [Header] = []
-        for line in text.split(separator: "\n") {
+        for line in text.split(whereSeparator: { $0 == "\n" || $0 == "\r\n" }) {
             if line.first == " " || line.first == "\t", !headers.isEmpty {
                 headers[headers.count - 1].value += " " + line.trimmingCharacters(in: .whitespaces)
             } else if let colon = line.firstIndex(of: ":") {
@@ -307,7 +365,8 @@ public enum MIME {
             guard b[i] == 0x3D else { out.append(b[i]); i += 1; continue }
             if i + 1 < b.count, b[i + 1] == 0x0A { i += 2; continue }
             if i + 2 < b.count, b[i + 1] == 0x0D { i += 3; continue }
-            if i + 2 < b.count, let byte = UInt8(String(decoding: b[(i + 1)...(i + 2)], as: UTF8.self), radix: 16) {
+            // A sign is a number to `UInt8`, but not here.
+            if i + 2 < b.count, b[i + 1] != 0x2B, b[i + 1] != 0x2D, let byte = UInt8(String(decoding: b[(i + 1)...(i + 2)], as: UTF8.self), radix: 16) {
                 out.append(byte); i += 3
             } else { out.append(b[i]); i += 1 }
         }
@@ -319,18 +378,28 @@ public enum MIME {
         guard text.contains("=?") else { return text }
         let regex = try! NSRegularExpression(pattern: #"=\?([^?]+)\?([bBqQ])\?([^?]*)\?="#)
         let joined = text.replacingOccurrences(of: #"\?=\s+=\?"#, with: "?==?", options: .regularExpression)
-        var out = "", last = joined.startIndex
+        var out = "", last = joined.startIndex, words: [(charset: String, payload: String, bytes: Data?)] = []
+        // Some programs cut a character in two between words, so those side by side are read together.
+        func flush() {
+            guard let charset = words.first?.charset else { return }
+            func read(_ d: Data) -> String? { TextDecoding.string(d, contentType: "text/plain; charset=\(charset)") }
+            let bytes = words.compactMap(\.bytes)
+            out += (bytes.count == words.count ? read(Data(bytes.joined())) : nil) ?? words.map { $0.bytes.flatMap(read) ?? $0.payload }.joined()
+            words = []
+        }
         for m in regex.matches(in: joined, range: NSRange(joined.startIndex..., in: joined)) {
             let whole = Range(m.range, in: joined)!
+            let charset = joined[Range(m.range(at: 1), in: joined)!].lowercased()
+            if whole.lowerBound != last || words.first?.charset != charset { flush() }
             out += joined[last..<whole.lowerBound]
             let payload = String(joined[Range(m.range(at: 3), in: joined)!])
             let isB = joined[Range(m.range(at: 2), in: joined)!].lowercased() == "b"
-            let bytes = isB ? Data(base64Encoded: payload) ?? Data()
+            let bytes = isB ? base64(Data(payload.utf8))
                             : quotedPrintable(Data(payload.replacingOccurrences(of: "_", with: " ").utf8))
-            let charset = joined[Range(m.range(at: 1), in: joined)!]
-            out += TextDecoding.string(bytes, contentType: "text/plain; charset=\(charset)") ?? payload
+            words.append((charset, payload, bytes))
             last = whole.upperBound
         }
+        flush()
         return out + joined[last...]
     }
 
@@ -371,7 +440,10 @@ public enum FileInspector {
     /// What a file is sent as. The name decides only where the bytes say little: style sheets, scripts and SVG all look like text.
     public static func type(of data: Data, at path: String) -> String {
         let found = detectType(data), ext = (path as NSString).pathExtension.lowercased()
-        guard ["text/plain", "application/octet-stream", "application/xml", "text/xml"].contains(found), !ext.isEmpty, ext != "bin",
+        // A bracket at the start is not yet JSON: `[hidden] { display: none }`.
+        let isUnsure = ["text/plain", "application/octet-stream", "application/xml", "text/xml"].contains(found)
+            || found == "application/json" && JSONValue.objects(data) == nil
+        guard isUnsure, !ext.isEmpty, ext != "bin",
               let named = UTType(filenameExtension: ext)?.preferredMIMEType else { return found }
         return named
     }
@@ -477,8 +549,11 @@ public enum FileInspector {
                 texts.append(String(decoding: text, as: UTF8.self))
             }
             let xml = texts.joined(separator: "\n")
-            return xml.replacingOccurrences(of: #"</(w:p|si|a:p)>"#, with: "\n", options: .regularExpression)
+            let plain = xml.replacingOccurrences(of: #"</(w:p|si|a:p)>"#, with: "\n", options: .regularExpression)
+                .replacingOccurrences(of: #"<(w:tab|w:br|a:br)\s*/>"#, with: " ", options: .regularExpression)
                 .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+            // "&" last, or "&amp;lt;" would become "<".
+            return [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&amp;", "&")].reduce(plain) { $0.replacingOccurrences(of: $1.0, with: $1.1) }
         }
         return TextDecoding.string(data)
     }

@@ -30,6 +30,18 @@ final class ModuleTests: XCTestCase {
         for q in ["kind:beacon", "signal:<-60", "-home", "security:*", "home office"] { XCTAssertFalse(RecordFilter(q).matches(r), q) }
     }
 
+    func testWordsWithAColonAreFoundInTheText() {
+        let line = ModuleRecord(kind: "data", source: "", title: "I (12) wifi: connected"), network = ModuleRecord(kind: "network", source: "", title: "Home", fields: [Header("security", "WPA2")])
+        for q in ["\"wifi: connected\"", "WiFi:", "-security:wep", "-security:*"] { XCTAssertTrue(RecordFilter(q).matches(line), q) }
+        for q in ["\"wifi: lost\"", "-wifi:", "security:wpa2"] { XCTAssertFalse(RecordFilter(q).matches(line), q) }
+        XCTAssertTrue(RecordFilter("security:wpa2").matches(network))
+    }
+
+    func testExportKeepsTheMilliseconds() throws {
+        let line = String(decoding: try RecordLog.encode([ModuleRecord(kind: "a", source: "", title: "", at: Date(timeIntervalSince1970: 1000.5))]), as: UTF8.self)
+        XCTAssertTrue(line.contains("1970-01-01T00:16:40.500Z"), line)
+    }
+
     func testExportWritesALinePerMatchingRecord() throws {
         let log = RecordLog()
         log.add([ModuleRecord(kind: "a", source: "", title: "1"), ModuleRecord(kind: "b", source: "", title: "2")])
@@ -46,6 +58,16 @@ final class ModuleTests: XCTestCase {
         XCTAssertEqual(c.rest(), Data("th".utf8))
         XCTAssertNil(c.rest())
         XCTAssertEqual(c.add(Data(count: LineCutter.longest + 1)).map(\.count), [LineCutter.longest])
+    }
+
+    /// Half a character is no text, and both pieces of the line would show as numbers.
+    func testLongLinesAreNotCutInsideACharacter() {
+        var c = LineCutter()
+        let line = Data(("x" + String(repeating: "я", count: 3000) + "\n").utf8)
+        let parts = stride(from: 0, to: line.count, by: 1024).flatMap { c.add(Data(line.dropFirst($0).prefix(1024))) }
+        XCTAssertEqual(parts.count, 2)
+        XCTAssertEqual(parts.reduce(Data(), +), line)
+        XCTAssertTrue(parts.allSatisfy { TextDecoding.string($0) != nil })
     }
 
     func testSerialPortReadsSendsAndSeesTheEnd() async throws {
@@ -133,6 +155,11 @@ final class ModuleTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: file) }
         let n = try await m.importFile(file)
         XCTAssertEqual([n, m.log.records.count], [1, 1])
+        let link = file.appendingPathExtension("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        defer { try? FileManager.default.removeItem(at: link) }
+        let linked = try await m.importFile(link)
+        XCTAssertEqual(linked, 1)
     }
 
     func testUnknownOptionsAreRefused() async {
@@ -161,6 +188,16 @@ final class ModuleTests: XCTestCase {
         XCTAssertEqual(r[0].source, "01:02:03:04:05:06")
         XCTAssertEqual(r[0].at.timeIntervalSince1970, 1000.5, accuracy: 0.001)
         XCTAssertEqual(r[1].fields.first("reason"), "7")
+    }
+
+    /// With the order bit four more bytes stand before the content.
+    func testFramesWithHTControl() throws {
+        let deauth = Data([0xC0, 0x80, 0, 0]) + Data(repeating: 2, count: 18) + Data(count: 2) + Data([9, 9, 9, 9]) + little(7, 2)
+        var hello = beacon; hello[1] = 0x80
+        let r = try WiFiModule().read(pcap(105, [deauth, hello[..<24] + Data(count: 4) + hello[24...], Data([0x74, 0, 0, 0]) + Data(repeating: 2, count: 6) + Data(count: 12)]))
+        XCTAssertEqual(r[0].fields.first("reason"), "7")
+        XCTAssertEqual(r[1].fields.first("ssid"), "Home")
+        XCTAssertNil(r[2].fields.first("from"), "a wrapped frame has no sender there")
     }
 
     func testPcapng() throws {
@@ -206,6 +243,14 @@ final class ModuleTests: XCTestCase {
         XCTAssertEqual(r[1].title, "ATT notification")
         XCTAssertEqual(r[1].source, "connection 64")
         XCTAssertEqual(r[1].at.timeIntervalSince1970, 101)
+    }
+
+    /// Seconds come before microseconds, or after them where both were written as one number.
+    func testPacketLoggerWithTheLowByteFirst() throws {
+        for (a, b) in [(1_700_000_000, 500_000), (500_000, 1_700_000_000)] {
+            let r = try BluetoothLog.records(little(12, 4) + little(a, 4) + little(b, 4) + Data([0, 3, 12, 0]))
+            XCTAssertEqual(r[0].at.timeIntervalSince1970, 1_700_000_000.5, accuracy: 0.001)
+        }
     }
 
     func testSnoop() throws {

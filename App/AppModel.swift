@@ -27,7 +27,7 @@ final class AppModel {
     let modules = ModuleRegistry()
     private(set) var live: TrafficModel?
     var page: Page? = UserDefaults.standard.string(forKey: "page").flatMap(Page.init) ?? .traffic { didSet { UserDefaults.standard.set(page?.rawValue, forKey: "page") } }
-    var alert: String? { didSet { if let alert { Log.app.error("\(Redactor.url(alert), privacy: .public)") } } }
+    var alert: String? { didSet { if let alert { Log.app.error("\(alert, privacy: .private)") } } }
     /// Short-lived information at the bottom of the window.
     var notice: String?
 
@@ -63,12 +63,8 @@ final class AppModel {
     private(set) var recovered: URL?
 
     /// What agents and scripts may do here. Chosen by the user only; no tool changes it.
-    var agentPolicy = AgentPolicy(access: UserDefaults.standard.string(forKey: "agentAccess").flatMap(AgentAccess.init) ?? .off,
-                                  hidesSecrets: UserDefaults.standard.object(forKey: "agentSecretsHidden") as? Bool ?? true) {
-        didSet {
-            UserDefaults.standard.set(agentPolicy.access.rawValue, forKey: "agentAccess")
-            UserDefaults.standard.set(agentPolicy.hidesSecrets, forKey: "agentSecretsHidden")
-        }
+    var agentPolicy = AgentPolicy(access: UserDefaults.standard.string(forKey: "agentAccess").flatMap(AgentAccess.init) ?? .off) {
+        didSet { UserDefaults.standard.set(agentPolicy.access.rawValue, forKey: "agentAccess") }
     }
     /// The latest calls, newest first.
     var agentCalls: [AgentTools.Call] = []
@@ -96,6 +92,8 @@ final class AppModel {
     }
 
     private init() {
+        // Read by every text view: JSON and headers typed into an editor must keep their quotes and dashes, whatever the Mac does in letters.
+        for k in ["QuoteSubstitution", "DashSubstitution", "SpellingCorrection"] { UserDefaults.standard.set(false, forKey: "NSAutomatic\(k)Enabled") }
         let loaded = ProfileStore.load()
         profiles = loaded
         let last = UserDefaults.standard.string(forKey: "profile").flatMap(UUID.init)
@@ -129,6 +127,12 @@ final class AppModel {
         refreshTrust()
         extensionControl.refreshAndUpdate()
         extensionControl.onReady = { let m = AppModel.shared; if m.startsAtLaunch, m.way == .transparent { m.start() } }
+        extensionControl.onLost = {
+            let m = AppModel.shared
+            guard m.isCapturing, m.way == .transparent, !m.isBusy, !m.isQuitting else { return }
+            m.alert = "The system extension was stopped, so nothing is captured any more. The traffic goes direct."
+            m.stop()
+        }
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in MainActor.assumeIsolated { AppModel.shared.tick() } }
         #if DEBUG
         if Screenshots.shows("interventions") || Screenshots.shows("paused") { interventions = true; engine?.chain.enabled = true }
@@ -177,15 +181,25 @@ final class AppModel {
     }
     func stop() { Task { do { try await setCapture(false) } catch { alert = error.localizedDescription } } }
 
+    /// How often the user or an agent wanted capturing to end, and how many of these wishes are done with.
+    @ObservationIgnored private var stops = 0
+    @ObservationIgnored private var stopped = 0
+
     /// Returns when the traffic comes here, or goes direct again.
     func setCapture(_ on: Bool) async throws {
         guard let engine else { throw ControlError("The engine could not start.") }
         if on, isQuitting { throw ControlError("Traffic Inspector is quitting.") }
+        if !on { stops += 1 }
+        defer { if !on { stopped += 1 } }
+        let before = stops
         if on, way == .transparent { await extensionControl.settle() }
-        try await waitUntilIdle()
+        // A stop asked for before this start goes first, or it would end what this one is to begin.
+        try await waitUntilIdle(after: on ? before : 0)
         if on, isQuitting { throw ControlError("Traffic Inspector is quitting.") }
         // Stopping always puts the network right, also when nothing seems to be captured.
         if on, isCapturing { return }
+        // Switched off while this start was still waiting: the later wish counts.
+        if on, stops != before { return }
         if on, way == .transparent, !extensionControl.state.isReady {
             throw ControlError("The system extension is not ready: \(extensionControl.state.label). See Setup, or choose another way there.")
         }
@@ -197,7 +211,11 @@ final class AppModel {
             try await engine.apply(profile)
             try await engine.start()
             switch way {
-            case .transparent: try await extensionControl.start(extensionSettings!)
+            case .transparent:
+                let settings = extensionSettings!
+                try await extensionControl.start(settings)
+                // Changed while the extension was starting, when it could not be told yet.
+                if let now = extensionSettings, now != settings { extensionControl.update(now) }
             case .systemProxy:
                 let port = engine.port, tool = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/inspector").path
                 SystemProxy.startGuard(tool: tool)
@@ -213,10 +231,10 @@ final class AppModel {
         }
     }
 
-    /// A start or stop under way is let finish.
-    private func waitUntilIdle() async throws {
-        for _ in 0..<300 where isBusy { try await Task.sleep(for: .milliseconds(100)) }
-        guard !isBusy else { throw ControlError("Capturing is still being started or stopped.") }
+    /// A start or stop under way is let finish, and so many stops that wait like this.
+    private func waitUntilIdle(after earlier: Int = 0) async throws {
+        for _ in 0..<300 where isBusy || stopped < earlier { try await Task.sleep(for: .milliseconds(100)) }
+        guard !isBusy, stopped >= earlier else { throw ControlError("Capturing is still being started or stopped.") }
     }
 
     /// Runs `work` with the engine on. When that takes a start, nothing else may start capturing meanwhile: the stop at the end would leave
@@ -292,8 +310,14 @@ final class AppModel {
         // A change made less than a moment ago has not been saved yet.
         rememberView()
         do { try ProfileStore.save(profile) } catch { Log.app.error("profile not saved: \(error.localizedDescription, privacy: .public)") }
-        engine?.recorder.flush()
-        live?.store.close()
+        engine?.recorder.close(shown: live?.exchanges ?? [])
+        // Marks of what has ended a moment ago.
+        tick()
+        if let store = live?.store {
+            let empty = (try? store.isEmpty) ?? false
+            store.close()
+            if empty { SessionLibrary.delete(store.url) }
+        }
         UserDefaults.standard.set(false, forKey: "sessionOpen")
         try? FileManager.default.removeItem(at: Self.previews)
     }
@@ -328,9 +352,27 @@ final class AppModel {
             let port = engine?.port
             try await engine?.apply(profile)
             if let s = extensionSettings { extensionControl.update(s) }
-            if isCapturing, way == .systemProxy, let new = engine?.port, new != port { try await Task.detached { try SystemProxy.turnOn(port: new) }.value }
+            if engine?.port != port { try await followPort() }
         } catch {
+            // Without this a start under way would point the Mac's proxy setting at the engine that has just failed.
+            if engine?.isRunning != true { await letFinish() }
             if isCapturing, engine?.isRunning != true { try? await directNetwork() }
+            throw error
+        }
+    }
+
+    /// Waits for a start or stop under way. In a task of its own: the next change of the profile cancels ours, and would not see what is left to do.
+    private func letFinish() async { _ = await Task { await CleanUp.wait(seconds: 30) { !self.isBusy } }.value }
+
+    /// The engine has another port now, and the Mac's proxy setting must name it. Set after a stop has put the old setting back, it would
+    /// point at nothing.
+    private func followPort() async throws {
+        await letFinish()
+        guard isCapturing, !isBusy, !isQuitting, way == .systemProxy, let port = engine?.port, port != 0 else { return }
+        isBusy = true
+        defer { isBusy = false }
+        do { try await Task.detached { try SystemProxy.turnOn(port: port) }.value } catch {
+            try? await directNetwork()
             throw error
         }
     }
@@ -379,13 +421,12 @@ final class AppModel {
 
     func startSession() throws {
         rememberView()
-        engine?.recorder.flush()
-        tick()
         let store = try SessionStore.new(profile: profile)
+        // What is in the old file belongs to the old list, all else to the new one.
+        let last = engine?.recorder.turn(to: store, shown: live?.exchanges ?? []) { inbox.take() }
+        live?.receive(last ?? [])
         let old = live?.store
         live = TrafficModel(store: store, isLive: true, title: "Current session", profile: profile)
-        engine?.recorder.store = store
-        engine?.recorder.flush()
         if let old {
             let empty = (try? old.isEmpty) ?? false
             old.close()
@@ -393,6 +434,12 @@ final class AppModel {
         }
         UserDefaults.standard.set(store.url.path, forKey: "session")
         UserDefaults.standard.set(true, forKey: "sessionOpen")
+    }
+
+    /// What was stored a moment ago is on its way to the list: it must not come into it after its file was emptied.
+    func clear(_ t: TrafficModel) throws {
+        guard t === live, let engine else { return try t.clear() }
+        try engine.recorder.flush { tick(); try t.clear() }
     }
 
     func dismissRecovered() { recovered = nil }
@@ -426,12 +473,20 @@ final class AppModel {
 
     static var previews: URL { InspectorPaths.root.appendingPathComponent("Previews") }
 
+    /// The last part of a name from the network, no longer than the disk takes: the end of an address may be a long identifier.
+    static func fileName(_ name: String) -> String {
+        let last = (name as NSString).lastPathComponent
+        guard last.utf16.count > 200 else { return last }
+        let type = (last as NSString).pathExtension
+        return String(last.unicodeScalars.prefix(80)) + (type.isEmpty || type.utf16.count > 20 ? "" : "." + type)
+    }
+
     /// A copy for Quick Look, removed when the app quits.
     static func previewFile(_ data: Data, name: String) -> URL? {
         let folder = previews.appendingPathComponent(UUID().uuidString)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         // A name from the network must not lead out of the folder.
-        let safe = (name as NSString).lastPathComponent
+        let safe = fileName(name)
         let url = folder.appendingPathComponent(safe.isEmpty || safe.hasPrefix(".") || safe == "/" ? "file" : safe)
         return (try? data.write(to: url)) == nil ? nil : url
     }

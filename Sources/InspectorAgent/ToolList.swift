@@ -88,7 +88,7 @@ extension AgentTool {
                   [("ids", list("IDs")), ("comment", text("Empty removes it")), ("flagged", flag("Flag or unflag"))], required: ["ids"]),
         AgentTool("delete_traffic", .destroys, "Deletes recorded traffic from the current session, for good. To begin afresh without losing anything use sessions with action new.",
                   [("ids", list("IDs")), filter, ("all", flag("Everything"))]),
-        AgentTool("send_request", .changes, "Sends a request through the inspector, new or a recorded one with changes, and returns the exchange. With from_id only name what differs; hidden secrets are sent as they were recorded, but only to the same server (scheme, host and port).",
+        AgentTool("send_request", .changes, "Sends a request through the inspector, new or a recorded one with changes, and returns the exchange. With from_id only name what differs.",
                   [("from_id", text("Repeat this exchange")), ("method", text("Method")), ("url", text("Full URL")), ("set_headers", headers), ("remove_headers", list("Names")),
                    ("set_query", object("Query parameters")), ("set_json", object("JSON path in the body → value")), ("body", text("Whole new body")), ("body_base64", text("The same, for bytes")), ("max_chars", number("Of each body in the answer; default 6000")), session]),
         AgentTool("export_traffic", .changes, "Writes traffic to a file for other tools and returns its path. Formats: \(ExporterRegistry.all.map { "\($0.id) (\($0.name))" }.joined(separator: ", ")).",

@@ -21,24 +21,16 @@ extension AgentTools {
 
     func startModule(_ a: JSONValue) async throws -> JSONValue {
         let m = try module(a)
-        try await m.start((a["options"]?.object ?? [:]).mapValues { $0.string ?? $0.text() })
+        try await m.start((a["options"]?.object ?? [:]).filter { $0.value != .null }.mapValues { $0.string ?? $0.text() })
         return ["running": .bool(m.isRunning), "status": .string(m.status), "records": .int(m.log.records.count)]
     }
 
-    private nonisolated static func redacted(_ r: ModuleRecord) -> ModuleRecord {
-        var r = r
-        (r.title, r.fields, r.data) = (String(decoding: Redactor.console(Data(r.title.utf8)), as: UTF8.self), Redactor.redact(r.fields), Redactor.console(r.data))
-        return r
-    }
-    /// What the agent may see, and only by that it is chosen: otherwise a hidden secret could be guessed letter by letter.
-    /// `known`: up to this record nothing matched before; only those that are kept up to date may have changed. Without a filter nothing is
-    /// hidden yet: what is shown goes through `shown`.
-    private func visible(_ m: any InspectorModule, _ filter: RecordFilter, after: Int = 0, known: Int = 0) async -> [ModuleRecord] {
-        let hides = render.hides, all = m.log.records
+    /// `known`: up to this record nothing matched before; only those that are kept up to date may have changed.
+    private func matching(_ m: any InspectorModule, _ filter: RecordFilter, after: Int = 0, known: Int = 0) async -> [ModuleRecord] {
+        let all = m.log.records
         if filter.isEmpty { return all.filter { $0.id > after } }
-        return await Task.detached { all.filter { $0.id > after && ($0.id > known || $0.key != nil) }.map { hides ? Self.redacted($0) : $0 }.filter(filter.matches) }.value
+        return await Task.detached { all.filter { $0.id > after && ($0.id > known || $0.key != nil) && filter.matches($0) } }.value
     }
-    private func shown(_ r: ModuleRecord) -> ModuleRecord { render.hides ? Self.redacted(r) : r }
     private func row(_ r: ModuleRecord) -> [String: JSONValue] {
         var o: [String: JSONValue] = ["id": .int(r.id), "at": .string(Render.time(r.at)), "kind": .string(r.kind), "source": .string(r.source), "title": .string(Render.cut(r.title, 300).text)]
         if r.direction != .none { o["direction"] = .string(r.direction.rawValue) }
@@ -49,7 +41,7 @@ extension AgentTools {
 
     func listRecords(_ a: JSONValue) async throws -> JSONValue {
         let m = try module(a), filter = RecordFilter(a["filter"]?.string ?? ""), limit = try Self.limit(a["limit"], 50, 500), after = a["after_id"]?.int
-        var seen = (version: m.log.version, last: m.log.records.last?.id ?? 0), hits = await visible(m, filter, after: after ?? 0)
+        var seen = (version: m.log.version, last: m.log.records.last?.id ?? 0), hits = await matching(m, filter, after: after ?? 0)
         if let seconds = a["wait_seconds"]?.int, seconds > 0 {
             let end = Date().addingTimeInterval(Double(min(seconds, 50)))
             while hits.isEmpty, Date() < end {
@@ -57,24 +49,23 @@ extension AgentTools {
                 guard m.log.version != seen.version else { continue }
                 let known = seen.last
                 seen = (m.log.version, m.log.records.last?.id ?? 0)
-                hits = await visible(m, filter, after: after ?? 0, known: known)
+                hits = await matching(m, filter, after: after ?? 0, known: known)
             }
         }
         // Who reads on from an ID wants the next ones, everyone else the latest.
         let part = after == nil ? Array(hits.suffix(limit)) : Array(hits.prefix(limit))
         return ["matching": .int(hits.count), "running": .bool(m.isRunning), "status": .string(m.status), "dropped_oldest": .int(m.log.dropped),
-                "records": .array(part.map { .object(row(shown($0))) })]
+                "records": .array(part.map { .object(row($0)) })]
     }
 
     func getRecord(_ a: JSONValue) throws -> JSONValue {
         let m = try module(a), limit = try Self.limit(a["max_chars"], 6000, 100_000)
         guard let r = m.log.records.first(where: { $0.id == a["id"]?.int }) else { throw AgentError("No record with this ID; see list_records") }
-        let shown = shown(r)
-        var o = row(shown)
-        o["title"] = .string(shown.title)
-        if !shown.data.isEmpty {
-            if let t = TextDecoding.string(shown.data) { o["text"] = .string(Render.cut(t, limit).text) }
-            o["hex"] = .string(HexDump.text(shown.data, limit: limit / 4))
+        var o = row(r)
+        o["title"] = .string(r.title)
+        if !r.data.isEmpty {
+            if let t = TextDecoding.string(r.data) { o["text"] = .string(Render.cut(t, limit).text) }
+            o["hex"] = .string(HexDump.text(r.data, limit: limit / 4))
         }
         return .object(o)
     }
@@ -99,12 +90,11 @@ extension AgentTools {
 
     func exportRecords(_ a: JSONValue) async throws -> JSONValue {
         let m = try module(a), filter = RecordFilter(a["filter"]?.string ?? "")
-        let found = await visible(m, filter), hides = render.hides
-        let records = await Task.detached { hides && filter.isEmpty ? found.map(Self.redacted) : found }.value
+        let records = await matching(m, filter)
         guard !records.isEmpty else { throw AgentError("Nothing matches") }
         let url = newFile(a["name"]?.string ?? m.info.id, "jsonl")
         defer { writing.remove(url.path) }
         try await Task.detached { try RecordLog.encode(records).write(to: url, options: .atomic) }.value
-        return ["path": .string(url.path), "exported": .int(records.count), "secrets": .string(render.hides ? "known kinds were replaced" : "written as they are")]
+        return ["path": .string(url.path), "exported": .int(records.count)]
     }
 }

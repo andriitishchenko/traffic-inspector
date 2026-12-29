@@ -15,7 +15,15 @@ struct ProxyIngress: Sendable {
         do {
             guard let first = try await stream.read(timeout: .seconds(30)), !first.isEmpty else { return stream.close() }
             await stream.unread(first)
-            if first.first == 5 { try await socks(stream) } else { try await http(stream) }
+            switch first[first.startIndex] {
+            case 5: try await socks(stream)
+            // SOCKS4: "refused". Such a client, and one that begins with TLS, would wait for an answer for good.
+            case 4:
+                try await stream.write(Data([0, 0x5B, 0, 0, 0, 0, 0, 0]))
+                stream.close()
+            case 0x16: stream.close()
+            default: try await http(stream)
+            }
         } catch { stream.close() }
     }
 
@@ -40,19 +48,22 @@ struct ProxyIngress: Sendable {
 
     private func http(_ stream: ByteStream) async throws {
         let reader = StreamReader(stream)
-        guard let data = try await reader.readUntil(HTTP1.headEnd, limit: 64 * 1024) else { return stream.close() }
+        guard let data = try await reader.readHead(limit: HTTP1.maxHead) else { return stream.close() }
         let head = try HTTP1.request(data)
         let rest = reader.takeBuffered()
+        // The address the device reached us at is the one its proxy setting needs.
+        var own = stream.channel.localAddress?.ipAddress ?? ""
+        if own.hasPrefix("::ffff:") { own.removeFirst(7) }
+        let setup = { [own] (target: String) in
+            SetupPage.answer(target: target, authority: handler.services.authority, address: own, port: port, network: network?(), devices: devices)
+        }
         guard head.method == "CONNECT" else {
-            guard head.target.lowercased().hasPrefix("http://"), URLComponents(string: head.target)?.host != SetupPage.magicHost else {
+            guard ["http://", "https://"].contains(where: head.target.lowercased().hasPrefix), URLComponents(string: head.target)?.host != SetupPage.magicHost else {
                 defer { stream.close() }
-                // The address the device reached us at is the one its proxy setting needs.
-                var address = stream.channel.localAddress?.ipAddress ?? ""
-                if address.hasPrefix("::ffff:") { address.removeFirst(7) }
-                return try await stream.write(SetupPage.answer(target: head.target, authority: handler.services.authority, address: address, port: port, network: network?(), devices: devices))
+                return try await stream.write(setup(head.target))
             }
             await stream.unread(data + rest)
-            return await handler.handleProxyRequests(stream, source: Self.source(of: stream, port: port))
+            return await handler.handleProxyRequests(stream, source: Self.source(of: stream, port: port), setup: setup)
         }
         guard let (host, target) = Self.hostPort(head.target) else {
             try await stream.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
@@ -244,7 +255,7 @@ public enum SetupPage {
     }
 
     private static func escaped(_ s: String) -> String {
-        s.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "\"", with: "&quot;")
+        s.replacingOccurrences(of: "&", with: "&amp;", options: .literal).replacingOccurrences(of: "<", with: "&lt;", options: .literal).replacingOccurrences(of: ">", with: "&gt;", options: .literal).replacingOccurrences(of: "\"", with: "&quot;", options: .literal)
     }
 
     private static let head = """

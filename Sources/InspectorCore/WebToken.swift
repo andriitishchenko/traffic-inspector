@@ -20,19 +20,18 @@ public struct WebToken: Hashable, Sendable, Identifiable {
     /// Five parts (JWE, RFC 7516): the content is really encrypted.
     public var isEncrypted: Bool { payload == nil }
 
-    /// The start is that of `{"`; `anywhere` also takes one that is glued to other text.
-    static let anywhere = #"e[wy][A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+)?"#
-    private static let expression = try! NSRegularExpression(pattern: "(?<![A-Za-z0-9_-])" + anywhere)
+    /// The start is that of `{"`.
+    private static let expression = try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9_-])e[wy][A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+)?"#)
 
     /// Nil when it only looks like one.
     public init?(_ raw: String, place: String = "") {
         let parts = raw.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
-        guard parts.count == 3 || parts.count == 5, let head = Self.decode(parts[0]), let h = try? JSONSerialization.jsonObject(with: head) as? [String: Any],
+        guard parts.count == 3 || parts.count == 5, let head = Self.decode(parts[0]), let h = JSONValue.objects(head) as? [String: Any],
               let algorithm = h["alg"] as? String else { return nil }
         var body: [String: Any] = [:]
         if parts.count == 3 {
             guard !parts[1].isEmpty, let d = Self.decode(parts[1]) else { return nil }
-            body = (try? JSONSerialization.jsonObject(with: d) as? [String: Any]) ?? [:]
+            body = JSONValue.objects(d) as? [String: Any] ?? [:]
             payload = TextDecoding.pretty(d) ?? HexDump.text(d, limit: 4096)
         } else { payload = nil }
         self.raw = raw
@@ -80,9 +79,11 @@ public struct WebToken: Hashable, Sendable, Identifiable {
             guard s.contains("."), s.contains("ey") || s.contains("ew") else { return }
             for m in expression.matches(in: s, range: NSRange(s.startIndex..., in: s)) {
                 guard let r = Range(m.range, in: s) else { continue }
-                let raw = String(s[r]), name = place(field(before: s[..<r.lowerBound]) ?? "")
-                if let i = out.firstIndex(where: { $0.raw == raw }) { if !out[i].places.contains(name) { out[i].places.append(name) } }
-                else if out.count < 50, let t = WebToken(raw, place: name) { out.append(t) }
+                let raw = String(s[r]), known = out.firstIndex { $0.raw == raw }
+                if known == nil { guard out.count < 50, let t = WebToken(raw) else { continue }; out.append(t) }
+                // The slow part, so only for real ones: a page may be full of what only looks like a token.
+                let i = known ?? out.count - 1, name = place(field(before: s[..<r.lowerBound]) ?? "")
+                if !out[i].places.contains(name) { out[i].places.append(name) }
             }
         }
         for item in e.queryItems { add(item.value) { _ in "URL parameter \(item.name)" } }

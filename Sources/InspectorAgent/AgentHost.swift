@@ -17,9 +17,7 @@ public enum AgentAccess: String, Codable, CaseIterable, Sendable {
 
 public struct AgentPolicy: Sendable, Hashable {
     public var access: AgentAccess
-    /// Passwords, tokens and cookies are replaced in everything an agent is shown.
-    public var hidesSecrets: Bool
-    public init(access: AgentAccess, hidesSecrets: Bool = true) { self.access = access; self.hidesSecrets = hidesSecrets }
+    public init(access: AgentAccess) { self.access = access }
 }
 
 /// An error an agent can act on: says what to do instead.
@@ -75,8 +73,8 @@ public protocol AgentHost: AnyObject {
     /// The current session with what is under way, oldest first.
     func liveExchanges() -> [Exchange]
     func startSession() throws
-    func annotateLive(_ ids: [UUID], _ change: (inout Exchange) -> Void)
-    func deleteLive(_ ids: Set<UUID>)
+    func annotateLive(_ ids: [UUID], _ change: (inout Exchange) -> Void) throws
+    func deleteLive(_ ids: Set<UUID>) throws
 
     func changeKernelLoss(_ conditions: NetworkConditions?, ports: [Int]) async throws
     /// These two only bring up the question of macOS; the user answers it.

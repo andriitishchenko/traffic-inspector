@@ -71,26 +71,40 @@ public struct CaptureScope: Codable, Hashable, Sendable {
         return only.isEmpty ? nil : "Only these are read: " + only.joined(separator: "; ")
     }
 
+    /// Whether anything of an app on this Mac is captured, be it only some hosts or ports.
+    public func covers(_ source: TrafficSource) -> Bool {
+        let rules = apps.filter { $0.enabled && $0.matches(source) }
+        switch mode {
+        case .all: return true
+        case .selected: return !rules.isEmpty
+        case .allExcept: return !rules.contains { $0.hosts.isEmpty && $0.ports.isEmpty }
+        }
+    }
+
     public enum Decision: Equatable, Sendable { case inspect, tunnel(String) }
 
     public func decide(source: TrafficSource, host: String, port: Int) -> Decision {
-        let rule = apps.first { $0.enabled && $0.matches(source) }
+        // One app may be listed more than once, each time with other hosts or ports.
+        let rules = apps.filter { $0.enabled && $0.matches(source) }
+        let forPort = rules.filter { $0.ports.isEmpty || $0.ports.contains(port) }
+        let isListed = forPort.contains { $0.hosts.isEmpty || $0.hosts.contains { HostPattern.matches(host, $0) } }
         if source.device != nil {
             if !devices { return .tunnel("devices are off") }
         } else {
             switch mode {
             case .selected:
-                guard let rule else { return .tunnel("app not selected") }
-                if !rule.hosts.isEmpty, !rule.hosts.contains(where: { HostPattern.matches(host, $0) }) { return .tunnel("host not selected for the app") }
-                if !rule.ports.isEmpty, !rule.ports.contains(port) { return .tunnel("port not selected for the app") }
+                guard !rules.isEmpty else { return .tunnel("app not selected") }
+                guard !forPort.isEmpty else { return .tunnel("port not selected for the app") }
+                guard isListed else { return .tunnel("host not selected for the app") }
             case .allExcept:
-                if rule != nil { return .tunnel("app excluded") }
+                if isListed { return .tunnel("app excluded") }
             case .all: break
             }
         }
+        // Before the hosts: of an address without a name those are decided later, with what is sent already being read.
+        if !ports.isEmpty, !ports.contains(port) { return .tunnel("port not selected") }
         if excludeHosts.contains(where: { HostPattern.matches(host, $0) }) { return .tunnel("host excluded") }
         if !includeHosts.isEmpty, !includeHosts.contains(where: { HostPattern.matches(host, $0) }) { return .tunnel("host not selected") }
-        if !ports.isEmpty, !ports.contains(port) { return .tunnel("port not selected") }
         return .inspect
     }
 }
@@ -136,6 +150,11 @@ public struct IngressSettings: Codable, Hashable, Sendable {
     public var wireGuardEnabled = false
     public var wireGuardPort = 51820
     public init() {}
+    /// For a new reverse port. One that is taken already would stop the capture.
+    public var freeReversePort: Int {
+        let taken = Set(reversePorts.map(\.localPort) + [proxyPort])
+        return (9000...65535).first { !taken.contains($0) } ?? 0
+    }
 }
 
 public enum CertificateTest: String, Codable, CaseIterable, Sendable {
@@ -167,6 +186,8 @@ public struct TLSSettings: Codable, Hashable, Sendable {
 
 public struct StorageSettings: Codable, Hashable, Sendable {
     public var maxBodyMB = 64
+    /// In bytes, for whatever number an imported profile has.
+    public var maxBody: Int { min(1024, max(1, maxBodyMB)) << 20 }
     public var keepSessionsDays = 7
     public init() {}
 }
@@ -250,7 +271,7 @@ public struct Profile: Codable, Hashable, Sendable, Identifiable {
 
 public enum InspectorPaths {
     public static var root: URL {
-        if let custom = ProcessInfo.processInfo.environment["INSPECTOR_HOME"] { return URL(fileURLWithPath: custom) }
+        if let custom = ProcessInfo.processInfo.environment["INSPECTOR_HOME"], !custom.isEmpty { return URL(fileURLWithPath: custom) }
         return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("TrafficInspector")
     }
     public static var profiles: URL { folder("Profiles") }
@@ -284,7 +305,9 @@ public enum ProfileStore {
 
     public static func load() -> [Profile] {
         let files = (try? FileManager.default.contentsOfDirectory(at: InspectorPaths.profiles, includingPropertiesForKeys: nil)) ?? []
-        let found = files.filter { $0.pathExtension == "json" }.compactMap { try? decode(Data(contentsOf: $0)) }
+        let all = files.filter { $0.pathExtension == "json" }.compactMap { u in (try? decode(Data(contentsOf: u))).map { (file: u, profile: $0) } }
+        // A file copied by hand has the ID of the first: the one that is saved to counts.
+        let found = Dictionary(grouping: all, by: \.profile.id).values.map { same in (same.first { $0.file.lastPathComponent == url($0.profile).lastPathComponent } ?? same[0]).profile }
         guard found.isEmpty else { return found.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending } }
         Profile.starters.forEach { try? save($0) }
         return Profile.starters

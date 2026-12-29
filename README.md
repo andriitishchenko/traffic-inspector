@@ -46,14 +46,14 @@ Traffic Inspector decrypts the connections of the apps **you choose**, names wha
 ### Let an AI agent do the work
 
 - An MCP server and a command line offer the same functions as the window: *"Look at what this app sends when I sign in, and tell me what fails."*
-- Off until you allow it, with a list of every call. Known kinds of passwords, tokens and cookies are hidden from agents.
+- Off until you allow it, with a list of every call. Agents see traffic decrypted, as you do.
 - Runs without a window too, for scripts and build machines.
 
 ### And also
 
 - **SSL pinning**: shows which apps refuse the certificate and why, and lets those connections pass so that the app keeps working. Pinning is not circumvented.
 - **Certificate test**: finds apps that accept a bad certificate.
-- **Sessions** with an optional password, HAR import, export to HAR, JSON lines, CSV, cURL, mail and files, with secrets replaced by default.
+- **Sessions** with an optional password, HAR import, export to HAR, JSON lines, CSV, cURL, mail and files.
 - **Serial port, Wi-Fi and Bluetooth** monitors beside the web traffic.
 
 ## Quick start

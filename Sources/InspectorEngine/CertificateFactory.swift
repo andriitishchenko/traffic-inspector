@@ -11,8 +11,10 @@ private func derTLV(tag: UInt8, bytes: Data) -> Data {
         out.append(UInt8(len))
     } else if len <= 0xFF {
         out.append(contentsOf: [0x81, UInt8(len)])
-    } else {
+    } else if len <= 0xFFFF {
         out.append(contentsOf: [0x82, UInt8(len >> 8), UInt8(len & 0xFF)])
+    } else {
+        out.append(contentsOf: [0x83, UInt8(truncatingIfNeeded: len >> 16), UInt8(truncatingIfNeeded: len >> 8), UInt8(len & 0xFF)])
     }
     out.append(bytes)
     return out
@@ -183,16 +185,16 @@ private func derExtension(oid: [UInt8], critical: Bool = false, value: Data) -> 
     return derSeq(parts.reduce(Data(), +))
 }
 
-private func buildSANExtension(host: String) -> Data {
+private func buildSANExtension(hosts: [String]) -> Data {
     // dNSName [2] IMPLICIT IA5String
     // iPAddress [7] when the client asked for an address.
-    var v4 = in_addr(), v6 = in6_addr()
-    let dnsName: Data
-    if inet_pton(AF_INET, host, &v4) == 1 { dnsName = derTLV(tag: 0x87, bytes: withUnsafeBytes(of: v4) { Data($0) }) }
-    else if inet_pton(AF_INET6, host, &v6) == 1 { dnsName = derTLV(tag: 0x87, bytes: withUnsafeBytes(of: v6) { Data($0) }) }
-    else { dnsName = derTLV(tag: 0x82, bytes: Data(host.utf8)) }
-    let sanValue = derSeq(dnsName)
-    return derExtension(oid: oidSAN, value: sanValue)
+    func name(_ host: String) -> Data {
+        var v4 = in_addr(), v6 = in6_addr()
+        if inet_pton(AF_INET, host, &v4) == 1 { return derTLV(tag: 0x87, bytes: withUnsafeBytes(of: v4) { Data($0) }) }
+        if inet_pton(AF_INET6, host, &v6) == 1 { return derTLV(tag: 0x87, bytes: withUnsafeBytes(of: v6) { Data($0) }) }
+        return derTLV(tag: 0x82, bytes: Data(host.utf8))
+    }
+    return derExtension(oid: oidSAN, value: derSeq(hosts.map(name).reduce(Data(), +)))
 }
 
 private func buildLeafBasicConstraintsExtension() -> Data {
@@ -292,6 +294,8 @@ enum CertificateFactory {
     static let rootValidity: TimeInterval = 10 * 365 * 86400
     /// Short: leaves are made on demand.
     static let leafValidity: TimeInterval = 86400
+    /// How far the clock of a device may be behind: it would find a new certificate not valid yet.
+    static let clockError: TimeInterval = 86400
 
     /// A fresh in-memory P-256 key pair.
     static func makeKey() throws -> SecKey {
@@ -317,7 +321,7 @@ enum CertificateFactory {
             serialBytes: randomSerial(),
             issuerNameDER: name,
             subjectNameDER: name,
-            notBefore: now.addingTimeInterval(-60),
+            notBefore: now.addingTimeInterval(-clockError),
             notAfter: now.addingTimeInterval(rootValidity),
             subjectPublicKeyDER: publicKeyDER,
             extensions: [
@@ -329,8 +333,8 @@ enum CertificateFactory {
         return (try sign(tbs: tbs, with: key), key)
     }
 
-    /// A server certificate for `host`, carrying `publicKey`, signed by the root.
-    static func makeLeaf(host: String, publicKey: SecKey,
+    /// A server certificate for `host`, and `address` when it has to hold for that too, carrying `publicKey`, signed by the root.
+    static func makeLeaf(host: String, address: String? = nil, publicKey: SecKey,
                          caCertificate: SecCertificate, caKey: SecKey,
                          notAfterLimit: Date? = nil,
                          now: Date = Date()) throws -> SecCertificate {
@@ -344,13 +348,13 @@ enum CertificateFactory {
             serialBytes: randomSerial(),
             issuerNameDER: issuerDER,
             subjectNameDER: derNameCN(wildcardCN(for: host)),
-            notBefore: now.addingTimeInterval(-60),
+            notBefore: now.addingTimeInterval(-clockError),
             notAfter: min(now.addingTimeInterval(leafValidity), notAfterLimit ?? .distantFuture),
             subjectPublicKeyDER: try publicKeyDER(ofPublic: publicKey),
             extensions: [
                 buildLeafBasicConstraintsExtension(),
                 buildLeafKeyUsageExtension(),
-                buildSANExtension(host: host),
+                buildSANExtension(hosts: [host] + (address.map { [$0] } ?? [])),
                 buildEKUExtension(),
             ] + (caPublicKeyDER.map { [buildAKIDExtension(caPublicKeyDER: $0)] } ?? [])
         )

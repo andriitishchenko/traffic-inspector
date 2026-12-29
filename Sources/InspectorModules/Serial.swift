@@ -18,7 +18,12 @@ struct LineCutter {
             out.append(Data(buffer[buffer.startIndex...n]))
             buffer = Data(buffer[(n + 1)...])
         }
-        while buffer.count >= Self.longest { out.append(Data(buffer.prefix(Self.longest))); buffer = Data(buffer.dropFirst(Self.longest)) }
+        while buffer.count > Self.longest {
+            // Not inside a character of UTF-8: neither half would be text.
+            let n = (Self.longest - 3...Self.longest).last { buffer[buffer.startIndex + $0] & 0xC0 != 0x80 } ?? Self.longest
+            out.append(Data(buffer.prefix(n)))
+            buffer = Data(buffer.dropFirst(n))
+        }
         return out
     }
     mutating func rest() -> Data? { defer { buffer = Data() }; return buffer.isEmpty ? nil : buffer }
@@ -123,7 +128,7 @@ public final class SerialModule: InspectorModule {
         unshown = []
     }
     private func record(_ d: Data, _ direction: ModuleRecord.Direction) -> ModuleRecord {
-        let text = TextDecoding.string(d)?.trimmingCharacters(in: .newlines) ?? d.prefix(32).map { String(format: "%02x", $0) }.joined(separator: " ")
+        let text = TextDecoding.string(d)?.trimmingCharacters(in: .newlines) ?? ModuleRecord.hex(d)
         return ModuleRecord(kind: "data", source: port, title: text, direction: direction, data: d)
     }
 

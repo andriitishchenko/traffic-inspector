@@ -17,7 +17,7 @@ func fail(_ message: String) -> Never { warn(message); exit(1) }
 
 let help = """
 usage: inspector mcp                          MCP server on standard input and output; controls the app, and opens it when needed
-       inspector mcp --headless [--read-only] [--show-secrets] [--profile file.json] [--port n] [--all]
+       inspector mcp --headless [--read-only] [--profile file.json] [--port n] [--all]
                                               the same with an engine of its own, without the app
        inspector call <tool> ['{…}' | -]      one tool, its arguments as JSON (- reads them from standard input)
        inspector tools [--json]               the tools and their arguments
@@ -41,7 +41,10 @@ func checkOptions(_ flags: Set<String>, values: Set<String>) {
 func startProfile() throws -> Profile {
     var profile = Profile(name: "Command line")
     if let path = option("--profile") { profile = try ProfileStore.decode(Data(contentsOf: URL(fileURLWithPath: path))) }
-    if let port = option("--port").flatMap(Int.init) { profile.ingress.proxyPort = port }
+    if let text = option("--port") {
+        guard let port = Int(text), (0...65535).contains(port) else { fail("--port needs a number up to 65535, not “\(text)”") }
+        profile.ingress.proxyPort = port
+    }
     if arguments.contains("--all") { profile.scope.mode = .all }
     return profile
 }
@@ -86,7 +89,7 @@ func interrupted() async {
 
 @MainActor func serveHeadless() async throws {
     let host = try HeadlessHost(profile: try startProfile())
-    let policy = AgentPolicy(access: arguments.contains("--read-only") ? .read : .full, hidesSecrets: !arguments.contains("--show-secrets"))
+    let policy = AgentPolicy(access: arguments.contains("--read-only") ? .read : .full)
     let tools = AgentTools(host: host) { policy }
     if policy.access == .read { try await host.setCapture(true) }
     let server = MCPServer { tool, arguments, client in await tools.call(tool, arguments, client: client) }
@@ -104,6 +107,7 @@ func runEngine() async throws {
     let profile = try startProfile()
     let engine = try Engine()
     let store = try option("--session").map { try SessionStore(url: URL(fileURLWithPath: $0)) } ?? SessionStore.new(profile: profile)
+    store.claim()
     engine.recorder.store = store
     engine.chain.enabled = arguments.contains("--interventions")
     engine.onError { FileHandle.standardError.write(Data("\($0)\n".utf8)) }
@@ -116,14 +120,14 @@ func runEngine() async throws {
     print("proxy on port \(engine.port); certificate \(engine.authority.info.certificateURL.path); session \(store.url.path)")
     await interrupted()
     await engine.stop()
-    engine.recorder.flush()
+    engine.recorder.close()
     store.close()
 }
 
 do {
     switch arguments.first {
     case "mcp":
-        if arguments.contains("--headless") { checkOptions(["--headless", "--read-only", "--show-secrets", "--all"], values: ["--profile", "--port"]) } else { checkOptions([], values: []) }
+        if arguments.contains("--headless") { checkOptions(["--headless", "--read-only", "--all"], values: ["--profile", "--port"]) } else { checkOptions([], values: []) }
         if arguments.contains("--headless") { try await serveHeadless() } else { await MCPServer(call: callApp).serveStandardIO() }
     case "call":
         guard arguments.count > 1 else { fail("Name a tool; “inspector tools” lists them") }

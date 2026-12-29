@@ -21,7 +21,15 @@ public final class Authority: @unchecked Sendable {
     private static var certificateURL: URL { InspectorPaths.authority.appendingPathComponent("traffic-inspector-ca.pem") }
     private static var keyURL: URL { InspectorPaths.authority.appendingPathComponent("traffic-inspector-ca-key.pem") }
 
-    public init() throws { root = try Self.load() ?? Self.create() }
+    public init() throws { root = try Self.alone { try Self.load() ?? Self.create() } }
+
+    /// The app and the command-line tool may start at the same time: the second one takes what the first one made.
+    static func alone<T>(_ work: () throws -> T) rethrows -> T {
+        let file = open(InspectorPaths.authority.appendingPathComponent(".lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        defer { if file >= 0 { close(file) } }
+        if file >= 0 { flock(file, LOCK_EX) }
+        return try work()
+    }
 
     private static func load() -> (certificate: SecCertificate, key: SecKey)? {
         guard let pem = try? String(contentsOf: certificateURL, encoding: .utf8), let keyPEM = try? String(contentsOf: keyURL, encoding: .utf8),
@@ -46,7 +54,7 @@ public final class Authority: @unchecked Sendable {
 
     /// A new authority in place of the old one, whose trust is worthless from then on. Devices need the new certificate.
     public func reissue() throws {
-        let made = try Self.create()
+        let made = try Self.alone { try Self.create() }
         lock.withLock { root = made; contexts.removeAll() }
     }
 
@@ -61,7 +69,7 @@ public final class Authority: @unchecked Sendable {
 
     /// A line for a terminal: programs started after it use the proxy and accept the certificate.
     public func terminalEnvironment(port: Int) -> String {
-        let q = "'" + info.certificateURL.path.replacingOccurrences(of: "'", with: "'\\''") + "'", p = "http://127.0.0.1:\(port)"
+        let q = "'" + info.certificateURL.path.replacingOccurrences(of: "'", with: "'\\''", options: .literal) + "'", p = "http://127.0.0.1:\(port)"
         return "export HTTPS_PROXY=\(p) HTTP_PROXY=\(p) NODE_USE_ENV_PROXY=1 NODE_EXTRA_CA_CERTS=\(q) SSL_CERT_FILE=\(q) REQUESTS_CA_BUNDLE=\(q) CURL_CA_BUNDLE=\(q) GIT_SSL_CAINFO=\(q)"
     }
 
@@ -78,10 +86,10 @@ public final class Authority: @unchecked Sendable {
         return SecTrustEvaluateWithError(trust, nil)
     }
 
-    /// The server side of the app's TLS connection for `host`, offering `protocols`.
-    func serverContext(host: String, protocols: [String], test: CertificateTest = .none) throws -> NIOSSLContext {
+    /// The server side of the app's TLS connection for `host` (and `address`), offering `protocols`.
+    func serverContext(host: String, address: String? = nil, protocols: [String], test: CertificateTest = .none) throws -> NIOSSLContext {
         try lock.withLock {
-            let id = "\(test.rawValue)|\(host)|\(protocols.joined(separator: ","))"
+            let id = "\(test.rawValue)|\(host)|\(address ?? "")|\(protocols.joined(separator: ","))"
             if let hit = contexts[id], hit.made.timeIntervalSinceNow > -12 * 3600 { return hit.context }
             var issuer = root
             if test == .untrustedIssuer {
@@ -92,13 +100,14 @@ public final class Authority: @unchecked Sendable {
                 issuer = untrusted!
             }
             let key = try CertificateFactory.makeKey()
-            let leaf = try CertificateFactory.makeLeaf(host: test == .wrongHost ? "certificate-test.invalid" : host, publicKey: SecKeyCopyPublicKey(key)!,
+            let leaf = try CertificateFactory.makeLeaf(host: test == .wrongHost ? "certificate-test.invalid" : host, address: test == .wrongHost ? nil : address, publicKey: SecKeyCopyPublicKey(key)!,
                                                        caCertificate: issuer.certificate, caKey: issuer.key,
                                                        now: test == .expired ? Date().addingTimeInterval(-3 * 86400) : Date())
             var config = TLSConfiguration.makeServerConfiguration(
                 certificateChain: [.certificate(try NIOSSLCertificate(bytes: [UInt8](SecCertificateCopyData(leaf) as Data), format: .der))],
                 privateKey: .privateKey(try NIOSSLPrivateKey(bytes: [UInt8](CertificateFactory.pem(privateKey: key).utf8), format: .pem)))
-            config.minimumTLSVersion = .tlsv12
+            // An old client is not to be taken for one that refuses our certificate.
+            config.minimumTLSVersion = .tlsv1
             config.applicationProtocols = protocols
             let context = try NIOSSLContext(configuration: config)
             if contexts.count > 2000 { contexts.removeAll() }

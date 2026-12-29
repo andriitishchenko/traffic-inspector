@@ -58,7 +58,8 @@ public final class HeadlessHost: AgentHost {
         let engine = try Engine()
         self.engine = engine
         self.profile = profile
-        profiles = ProfileStore.load() + [profile]
+        // Started with one of them, it must not be there twice.
+        profiles = ProfileStore.load().filter { $0.id != profile.id } + [profile]
         FileInspector.pdfText = { PDFDocument(data: $0)?.string }
         if SystemProxy.isLeftBehind { try SystemProxy.restore() }
         engine.onExchange { [traffic, recorder = engine.recorder] in if let marked = traffic.add($0) { try? recorder.store?.save(marked) } }
@@ -68,32 +69,49 @@ public final class HeadlessHost: AgentHost {
         try startSession()
     }
 
-    public func setCapture(_ on: Bool) async throws {
-        guard let engine else { return }
-        if on {
-            guard way != .transparent else { throw AgentError("The system extension belongs to the app. Without the app use the way systemProxy or manual.") }
-            try await engine.apply(profile)
-            try await engine.start()
-            isCapturing = true
-            if way == .systemProxy {
-                let port = engine.port
-                // Itself, when it is the command-line tool.
-                if let tool = Bundle.main.executablePath, tool.hasSuffix("/inspector") { SystemProxy.startGuard(tool: tool) }
-                do { try await Task.detached { try SystemProxy.turnOn(port: port) }.value } catch { try? await setCapture(false); throw error }
-            }
-        } else {
-            isCapturing = false
-            var problem: Error?
-            do { try await Task.detached { try SystemProxy.restoreOwn() }.value } catch { problem = error }
-            await engine.stop()
-            if let problem { throw problem }
-        }
+    private var lastChange: Task<Void, Error>?
+    /// Starts, stops and changes one after another: agents call side by side, and a proxy setting made after a stop would point at nothing.
+    private func inTurn(_ work: @escaping @MainActor () async throws -> Void) async throws {
+        let before = lastChange
+        let mine = Task { _ = await before?.result; try await work() }
+        lastChange = mine
+        try await mine.value
+    }
+
+    public func setCapture(_ on: Bool) async throws { try await inTurn { [self] in try await on ? start() : stop() } }
+
+    private func start() async throws {
+        guard let engine, !isCapturing else { return }
+        guard way != .transparent else { throw AgentError("The system extension belongs to the app. Without the app use the way systemProxy or manual.") }
+        try await engine.apply(profile)
+        try await engine.start()
+        isCapturing = true
+        guard way == .systemProxy else { return }
+        // Itself, when it is the command-line tool.
+        if let tool = Bundle.main.executablePath, tool.hasSuffix("/inspector") { SystemProxy.startGuard(tool: tool) }
+        try await pointHere(engine.port)
+    }
+    private func stop() async throws {
+        isCapturing = false
+        var problem: Error?
+        do { try await Task.detached { try SystemProxy.restoreOwn() }.value } catch { problem = error }
+        await engine?.stop()
+        if let problem { throw problem }
+    }
+    private func pointHere(_ port: Int) async throws {
+        do { try await Task.detached { try SystemProxy.turnOn(port: port) }.value } catch { try? await stop(); throw error }
     }
     public func settle() async throws {
-        try? liveStore?.setProfile(profile)
-        let port = engine?.port
-        try await engine?.apply(profile)
-        if isCapturing, way == .systemProxy, let new = engine?.port, new != port { try await Task.detached { try SystemProxy.turnOn(port: new) }.value }
+        try await inTurn { [self] in
+            try? liveStore?.setProfile(profile)
+            let port = engine?.port
+            do { try await engine?.apply(profile) } catch {
+                // The new port is taken, say: the proxy setting must not point at an engine that is not there.
+                if isCapturing, engine?.isRunning != true { try? await stop() }
+                throw error
+            }
+            if isCapturing, way == .systemProxy, let new = engine?.port, new != port { try await pointHere(new) }
+        }
     }
     public func rememberView() {}
     public func applyView() {}
@@ -111,20 +129,26 @@ public final class HeadlessHost: AgentHost {
 
     public func liveExchanges() -> [Exchange] { traffic.all }
     public func startSession() throws {
-        engine?.recorder.flush()
-        let old = liveStore, store = try SessionStore.new(profile: profile), empty = traffic.all.isEmpty
-        engine?.recorder.store = store
-        engine?.recorder.flush()
+        let old = liveStore, store = try SessionStore.new(profile: profile)
+        engine?.recorder.turn(to: store, shown: traffic.all) { traffic.removeAll() }
         liveStore = store
-        traffic.removeAll()
-        old?.close()
-        if let old, empty { SessionLibrary.delete(old.url) }
+        guard let old else { return }
+        let empty = (try? old.isEmpty) ?? false
+        old.close()
+        if empty { SessionLibrary.delete(old.url) }
     }
-    public func annotateLive(_ ids: [UUID], _ change: (inout Exchange) -> Void) {
-        for e in traffic.change(Set(ids), change) where e.isFinished { try? liveStore?.save(e) }
+    public func annotateLive(_ ids: [UUID], _ change: (inout Exchange) -> Void) throws {
+        let before = Dictionary(traffic.all.map { ($0.id, ($0.comment, $0.flagged)) }) { $1 }
+        for e in traffic.change(Set(ids), change) where e.isFinished {
+            do { try liveStore?.save(e) } catch {
+                // Not in the file, so not in the list either.
+                _ = traffic.change([e.id]) { x in if let old = before[x.id] { (x.comment, x.flagged) = old } }
+                throw error
+            }
+        }
     }
-    public func deleteLive(_ ids: Set<UUID>) {
-        guard (try? liveStore?.delete(Array(ids))) != nil else { return }
+    public func deleteLive(_ ids: Set<UUID>) throws {
+        try liveStore?.delete(Array(ids))
         traffic.remove(ids)
     }
 
@@ -141,7 +165,7 @@ public final class HeadlessHost: AgentHost {
     public func shutdown() async {
         interventions = false
         try? await setCapture(false)
-        engine?.recorder.flush()
+        engine?.recorder.close(shown: traffic.all)
         if let s = liveStore, traffic.all.isEmpty { s.close(); SessionLibrary.delete(s.url) } else { liveStore?.close() }
     }
 }

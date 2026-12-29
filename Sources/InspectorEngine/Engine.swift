@@ -30,9 +30,18 @@ public final class Engine: @unchecked Sendable {
     private var lastChange: Task<Void, Error>?
 
     public init() throws {
+        Self.allowManyConnections()
         authority = try Authority()
         upstream = Upstream(group: group, authority: authority)
         chain.interceptors = [rules, breakpoints]
+    }
+
+    /// Each connection takes two files. An app opened by the system may have 256, which the traffic of a whole Mac uses up at once.
+    private static func allowManyConnections() {
+        var limit = rlimit()
+        guard getrlimit(RLIMIT_NOFILE, &limit) == 0, limit.rlim_cur < min(limit.rlim_max, 10_240) else { return }
+        limit.rlim_cur = min(limit.rlim_max, 10_240)
+        setrlimit(RLIMIT_NOFILE, &limit)
     }
 
     /// Any thread.
@@ -81,6 +90,7 @@ public final class Engine: @unchecked Sendable {
         await stopListening()
         let ingress = profile.ingress, handler = self.handler, token = self.token
         do {
+            if let r = Self.loop(ingress) { throw EngineError("The port \(r.localPort) for \(r.host):\(r.port) leads back to itself. Choose another one in Settings.") }
             let first = try await listen(ingress.proxyPort, public: ingress.allowDevices) { [weak self] stream, port in
                 await ProxyIngress(handler: handler, token: token, port: port, network: self?.networkName, devices: self?.vpnDevices).accept(stream)
             }
@@ -90,12 +100,13 @@ public final class Engine: @unchecked Sendable {
                     await handler.handle(stream, source: ProxyIngress.source(of: stream, port: port), host: r.host, port: r.port, isFixed: true)
                 }
             }
-            if ingress.wireGuardEnabled {
+            // Both are for devices only, and the page hides their switches while none are accepted.
+            if ingress.allowDevices, ingress.wireGuardEnabled {
                 let server = try WireGuardServer(group: group, handler: handler, port: ingress.wireGuardPort)
                 try await server.start()
                 lock.withLock { wireGuard = server }
             }
-            if ingress.vpnEnabled {
+            if ingress.allowDevices, ingress.vpnEnabled {
                 let server = VPNServer(group: group, handler: handler, devices: vpnDevices, ports: vpnPorts)
                 try await server.start()
                 lock.withLock { vpn = server }
@@ -107,11 +118,31 @@ public final class Engine: @unchecked Sendable {
         }
     }
 
+    /// A port that stands for itself, maybe by way of others: one connection there would open the next without end.
+    static func loop(_ ingress: IngressSettings) -> ReversePort? {
+        // Other addresses of this Mac are ours only while we listen for devices.
+        let own = Set(["127.0.0.1", "localhost", "0.0.0.0"] + (ingress.allowDevices ? localAddresses() : [])), ports = Dictionary(ingress.reversePorts.map { ($0.localPort, $0) }) { a, _ in a }
+        return ingress.reversePorts.first { r in
+            var at = r
+            for _ in ports {
+                guard own.contains(at.host.lowercased()), let next = ports[at.port] else { return false }
+                at = next
+            }
+            return true
+        }
+    }
+
     /// The device side of the WireGuard tunnel, for a QR code. Nil when it is off.
     public func wireGuardConfiguration(address: String) -> String? { lock.withLock { wireGuard }?.clientConfiguration(endpoint: address) }
 
     private func listen(_ port: Int, public: Bool, _ accept: @escaping @Sendable (ByteStream, Int) async -> Void) async throws -> Channel {
+        guard (0...65535).contains(port) else { throw EngineError("There is no port \(port). Choose one up to 65535 in Settings.") }
         do {
+            // Where another program has only the address of this Mac, the system would let us have all the others, and it would get what
+            // apps here send to us.
+            if `public`, port != 0 {
+                try await ServerBootstrap(group: group).serverChannelOption(.socketOption(.so_reuseaddr), value: 1).bind(host: "127.0.0.1", port: port).get().close()
+            }
             let channel = try await ServerBootstrap(group: group)
                 .serverChannelOption(.backlog, value: 256)
                 .serverChannelOption(.socketOption(.so_reuseaddr), value: 1)

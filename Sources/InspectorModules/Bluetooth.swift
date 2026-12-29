@@ -89,7 +89,10 @@ enum BluetoothLog {
             let size = number(d, i, 4, big)
             guard size >= 9, size < 1 << 20 else { return nil }
             guard i + 4 + size <= d.count else { break }
-            let at = big ? Double(number(d, i + 4, 4)) + Double(number(d, i + 8, 4)) / 1e6 : Double(number(d, i + 8, 4, false)) + Double(number(d, i + 4, 4, false)) / 1e6
+            // Seconds and microseconds; with the low byte first also as one number, the microseconds before. Those are never a million.
+            var (seconds, micros) = (number(d, i + 4, 4, big), number(d, i + 8, 4, big))
+            if !big, micros >= 1_000_000 { swap(&seconds, &micros) }
+            let at = Double(seconds) + Double(micros) / 1e6
             let body = Data(d.dropFirst(i + 13).prefix(size - 9)), type = number(d, i + 12, 1)
             let known: (Int, ModuleRecord.Direction)? = [0: (1, .outgoing), 1: (4, .incoming), 2: (2, .outgoing), 3: (2, .incoming), 8: (3, .outgoing), 9: (3, .incoming)][type]
             if let (kind, way) = known { out.append(packet(kind, way, body, at)) }

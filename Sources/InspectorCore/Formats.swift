@@ -87,7 +87,7 @@ final class Chains: @unchecked Sendable {
             if !name.isEmpty { return String(name.prefix(100)) }
         }
         guard request.count < 256 * 1024 else { return nil }
-        if let o = try? JSONSerialization.jsonObject(with: request) as? [String: Any] { return (o["client_id"] as? String).map { String($0.prefix(100)) } }
+        if let o = JSONValue.objects(request) as? [String: Any] { return (o["client_id"] as? String).map { String($0.prefix(100)) } }
         return FormData.urlEncoded(String(decoding: request, as: UTF8.self)).first("client_id").map { String($0.prefix(100)) }
     }
 }
@@ -129,7 +129,7 @@ public enum APIFormat {
     private static func short(_ s: String) -> String { String(s.split(whereSeparator: \.isNewline).joined(separator: " ").prefix(200)) }
     private static func object(_ d: Data) -> Any? {
         guard d.count < limit, let first = d.first(where: { ![0x20, 0x09, 0x0A, 0x0D].contains($0) }), first == 0x7B || first == 0x5B else { return nil }
-        return try? JSONSerialization.jsonObject(with: d)
+        return JSONValue.objects(d)
     }
     /// A call, or several in one request.
     private static func list(_ o: Any?) -> [[String: Any]] { (o as? [String: Any]).map { [$0] } ?? o as? [[String: Any]] ?? [] }
@@ -203,7 +203,10 @@ public enum APIFormat {
             return APICall("SOAP", operation ?? e.request.headers.first("SOAPAction")?.trimmingCharacters(in: CharacterSet(charactersIn: "\"")), error: text.map(short))
         case "methodCall":
             let fault = answer().flatMap { XML.child($0, "fault") }
-            return APICall("XML-RPC", XML.child(root, "methodName")?.stringValue, error: fault.map { short($0.stringValue ?? "fault") })
+            return APICall("XML-RPC", XML.child(root, "methodName")?.stringValue, error: fault.map { f in
+                let parts = ["faultCode", "faultString"].compactMap { name in (try? f.nodes(forXPath: "value/struct/member[name='\(name)']/value"))?.first?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                return short(parts.isEmpty ? f.stringValue ?? "fault" : parts.joined(separator: ": "))
+            })
         default: return nil
         }
     }
@@ -238,13 +241,13 @@ public enum APIFormat {
         let fields = e.response.trailers + e.response.headers, status = fields.first("grpc-status")
         let failed = status.map { $0 != "0" } ?? false
         return APICall("gRPC", e.path.split(separator: "/").suffix(2).joined(separator: "/"),
-                       error: failed ? short("\(status!) \(fields.first("grpc-message")?.removingPercentEncoding ?? "")".trimmingCharacters(in: .whitespaces)) : nil)
+                       error: failed ? short("\(status!) \(fields.first("grpc-message").map { $0.removingPercentEncoding ?? $0 } ?? "")".trimmingCharacters(in: .whitespaces)) : nil)
     }
 
     private static func dns(_ e: Exchange, _ request: Data, _ response: Data) -> APICall {
         let question = e.queryItems.first("dns").flatMap(base64URL) ?? request
         let q = DNSPacket(question) ?? DNSPacket(response), a = DNSPacket(response)
-        return APICall("DoH", q?.question, error: a?.failure)
+        return APICall("DoH", q.flatMap { $0.question.isEmpty ? nil : $0.question }, error: a?.failure)
     }
     static func base64URL(_ s: String) -> Data? {
         let t = s.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
@@ -321,7 +324,8 @@ public enum EventStream {
     }
 
     public static func parse(_ d: Data) -> [Event] {
-        let text = String(decoding: d, as: UTF8.self).replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        // The mark that may stand before the first line is none of its name.
+        let text = String(decoding: d.starts(with: [0xEF, 0xBB, 0xBF]) ? d.dropFirst(3) : d, as: UTF8.self).replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         var out: [Event] = [], name = "", data: [Substring] = [], key: String?
         func end() {
             if !data.isEmpty { out.append(Event(id: out.count + 1, name: name.isEmpty ? "message" : name, data: data.joined(separator: "\n"), key: key)) }
@@ -329,10 +333,11 @@ public enum EventStream {
         }
         for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
             if line.isEmpty { end(); continue }
-            let parts = line.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
-            var value = parts.count > 1 ? parts[1] : ""
-            if value.first == " " { value.removeFirst() }
-            switch parts[0] {
+            // By bytes: an accent at the start of a value would be one character with the colon or the space.
+            let colon = line.utf8.firstIndex(of: 0x3A)
+            var value = colon.map { line[line.utf8.index(after: $0)...] } ?? ""
+            if value.utf8.first == 0x20 { value = value[value.utf8.index(after: value.startIndex)...] }
+            switch line[..<(colon ?? line.endIndex)] {
             case "event": name = String(value)
             case "data": data.append(value)
             case "id": key = String(value)
@@ -357,7 +362,7 @@ public enum EventStream {
     static func written(_ events: [Event]) -> String? {
         var out = ""
         for e in events {
-            guard let o = try? JSONSerialization.jsonObject(with: Data(e.data.utf8)) as? [String: Any] else { continue }
+            guard let o = JSONValue.objects(Data(e.data.utf8)) as? [String: Any] else { continue }
             if let t = (o["delta"] as? [String: Any])?["text"] as? String { out += t }
             else if o["type"] as? String == "response.output_text.delta", let t = o["delta"] as? String { out += t }
             else if let c = (o["choices"] as? [[String: Any]])?.first, let t = (c["delta"] as? [String: Any])?["content"] as? String { out += t }

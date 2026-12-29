@@ -1,5 +1,5 @@
 """Small HTTP, SMTP, IMAP and POP3 servers for the engine tests. Usage: servers.py cert.pem key.pem; prints the ports as JSON."""
-import base64, gzip, hashlib, json, socketserver, ssl, struct, sys, threading, time
+import base64, gzip, hashlib, json, socket, socketserver, ssl, struct, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -173,6 +173,35 @@ class Talk(Lines):
             else: self.wfile.write(b"echo " + line)
 
 
+class FTP(Lines):
+    """Every file is what was stored under its name before. Passive only."""
+    files = {}
+
+    def handle(self):
+        self.say("220 FTP ready")
+        data = None
+        for line in self.lines():
+            verb, _, name = line.decode().strip().partition(" ")
+            if verb in ("EPSV", "PASV"):
+                data = socket.create_server(("127.0.0.1", 0))
+                port = data.getsockname()[1]
+                self.say(f"229 Extended (|||{port}|)" if verb == "EPSV" else f"227 Passive (10,9,8,7,{port >> 8},{port & 255})")
+            elif verb in ("STOR", "RETR"):
+                self.say("150 go")
+                s = data.accept()[0]
+                if self.tls: s = context.wrap_socket(s, server_side=True)
+                if verb == "RETR": s.sendall(self.files[name])
+                else: self.files[name] = b"".join(iter(lambda: s.recv(65536), b""))
+                s.close()
+                self.say("226 done")
+            elif verb == "AUTH":
+                self.say("234 go")
+                self.upgrade()
+                self.tls = True
+            elif verb == "QUIT": return self.say("221 bye")
+            else: self.say("230 ok")
+
+
 class Postgres(Lines):
     """The beginning of PostgreSQL: a wish for TLS, one byte as the answer, then TLS."""
     def handle(self):
@@ -199,7 +228,7 @@ class SecureWeb(Web):
 
 
 servers = {"http": Web(("127.0.0.1", 0), HTTP), "https": SecureWeb(("127.0.0.1", 0), HTTP)}
-for name, handler in {"smtp": SMTP, "smtps": SMTPS, "imaps": IMAP, "pop3s": POP3, "talk": Talk, "postgres": Postgres}.items(): servers[name] = Server(("127.0.0.1", 0), handler)
+for name, handler in {"smtp": SMTP, "smtps": SMTPS, "imaps": IMAP, "pop3s": POP3, "talk": Talk, "postgres": Postgres, "ftp": FTP}.items(): servers[name] = Server(("127.0.0.1", 0), handler)
 
 
 class DNS(socketserver.BaseRequestHandler):

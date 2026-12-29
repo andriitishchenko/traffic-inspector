@@ -60,7 +60,8 @@ private struct ConditionRow: View {
     var body: some View {
         HStack {
             Picker("", selection: $condition.negated) { Text("").tag(false); Text("not").tag(true) }.labelsHidden().frame(width: 60)
-            Picker("", selection: $condition.field) { ForEach(fields, id: \.self) { Text($0.label).tag($0) } }.labelsHidden().frame(width: 170)
+            Picker("", selection: $condition.field) { ForEach(fields.contains(condition.field) ? fields : fields + [condition.field], id: \.self) { Text($0.label).tag($0) } }.labelsHidden().frame(width: 170)
+            if !fields.contains(condition.field) { Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange).help("Not known at that moment: this condition finds nothing") }
             if condition.field.takesKey { TextField("", text: $condition.key, prompt: Text("name")).labelsHidden().frame(width: 120) }
             Picker("", selection: $condition.op) { ForEach(FilterOp.allCases, id: \.self) { Text($0.label).tag($0) } }.labelsHidden().frame(width: 130)
             if condition.op != .exists { TextField("", text: $condition.value, prompt: Text("value")).labelsHidden().frame(minWidth: 120) }
@@ -105,10 +106,13 @@ struct RulesView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .onAppear {
-            selected = model.focus ?? selected ?? model.profile.rules.first?.id
-            model.focus = nil
-        }
+        .onAppear(perform: choose)
+        // Made in the window of a session while this page is open.
+        .onChange(of: model.focus) { if model.focus != nil { choose() } }
+    }
+    private func choose() {
+        selected = model.focus ?? selected ?? model.profile.rules.first?.id
+        model.focus = nil
     }
 }
 
@@ -169,7 +173,7 @@ private struct RuleEditor: View {
                 Picker("Changes the", selection: $rule.side) { Text("Request").tag(Side.request); Text("Response").tag(Side.response) }.pickerStyle(.segmented)
             }
             Section("When") {
-                FilterEditor(node: $rule.filter)
+                FilterEditor(node: $rule.filter, fields: FilterField.allCases.filter { $0.isKnown(at: rule.side) })
                 if rule.filter.conditions.isEmpty { Text("No conditions: applies to everything.").foregroundStyle(.orange) }
             }
             Section("Do, in this order") {
@@ -287,7 +291,7 @@ struct BreakpointsView: View {
                         Toggle("Only once", isOn: b.once)
                     }
                     Section("When") {
-                        FilterEditor(node: b.filter)
+                        FilterEditor(node: b.filter, fields: FilterField.allCases.filter { f in b.wrappedValue.onRequest && f.isKnown(at: .request) || b.wrappedValue.onResponse && f.isKnown(at: .response) })
                         Text("“Anything contains” looks everywhere: URL, headers, tokens (JWT), body and files, also in base64 or hex. With it, or with a condition on the body, the messages of open WebSockets are stopped too.").font(.callout).foregroundStyle(.secondary)
                     }
                 } else {
@@ -299,8 +303,10 @@ struct BreakpointsView: View {
                 }
             }.formStyle(.grouped).frame(maxWidth: .infinity)
         }
-        .onAppear { selected = model.focus ?? selected ?? model.profile.breakpoints.first?.id; model.focus = nil }
+        .onAppear(perform: choose)
+        .onChange(of: model.focus) { if model.focus != nil { choose() } }
     }
+    private func choose() { selected = model.focus ?? selected ?? model.profile.breakpoints.first?.id; model.focus = nil }
 }
 
 struct PausedBar: View {
@@ -396,6 +402,8 @@ private struct PausedEditor: View {
         _text = State(initialValue: message.message ?? Data())
     }
     private var stillThere: Bool { model.paused.contains { $0.id == message.id } }
+    /// A client would wait for the rest of an answer that has no proper status.
+    private var isSendable: Bool { message.message != nil || !answers || (100...999).contains(response.status) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -409,12 +417,12 @@ private struct PausedEditor: View {
             }
             if message.message != nil { BodyEditor(data: $text) } else if answers { ResponseFields(response: $response) } else { RequestFields(request: $request) }
             HStack {
-                Button(message.message != nil ? "Drop" : "Abort", role: .destructive) { decide(.abort) }
+                Button(message.message != nil ? "Drop" : "Abort", role: .destructive) { decide(.abort) }.disabled(!stillThere)
                 Spacer()
                 Button("Cancel") { dismiss() }
-                Button("Go On Unchanged") { decide(.resume(nil, nil)) }
-                Button("Go On with Changes") { decide(message.message != nil ? .message(text) : message.request == nil ? .resume(nil, response) : answers ? .respond(response) : .resume(request, nil)) }.keyboardShortcut(.defaultAction)
-            }.disabled(!stillThere)
+                Button("Go On Unchanged") { decide(.resume(nil, nil)) }.disabled(!stillThere)
+                Button("Go On with Changes") { decide(message.message != nil ? .message(text) : message.request == nil ? .resume(nil, response) : answers ? .respond(response) : .resume(request, nil)) }.keyboardShortcut(.defaultAction).disabled(!stillThere || !isSendable)
+            }
         }.padding().frame(minWidth: 720, minHeight: 600)
         .onAppear { model.engine?.breakpoints.keep(message.id) }
         .onDisappear { model.engine?.breakpoints.giveTime(message.id) }
@@ -440,7 +448,7 @@ struct RequestFields: View {
 private struct ResponseFields: View {
     @Binding var response: EditableResponse
     var body: some View {
-        HStack { Text("Status"); TextField("Status", value: $response.status, format: .number.grouping(.never)).frame(width: 80) }.textFieldStyle(.roundedBorder)
+        HStack { Text("Status"); TextField("Status", value: Binding(get: { response.status }, set: { if $0 != response.status { response.status = $0; response.reason = "" } }), format: .number.grouping(.never)).frame(width: 80) }.textFieldStyle(.roundedBorder)
         HeadersEditor(headers: $response.headers)
         BodyEditor(data: $response.body)
     }

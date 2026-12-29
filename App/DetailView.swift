@@ -40,7 +40,7 @@ struct DetailView: View {
             case .response: MessageView(exchange: exchange, side: .response, store: store)
             case .tokens: TokensView(tokens: tokens, usedAt: exchange.startedAt)
             case .decoded: DecodedView(values: encoded).id(exchange.id)
-            case .frames: FramesView(exchange: exchange, store: store)
+            case .frames: FramesView(exchange: exchange, store: store).id(exchange.id)
             case .files: FilesView(exchange: exchange, store: store)
             case .changes: ChangesView(exchange: exchange, store: store)
             }
@@ -195,10 +195,11 @@ private struct MessageView: View {
     var side: Side
     var store: SessionStore
     @Environment(AppModel.self) private var model
-    @State private var content: Data?
+    @State private var content: (of: String, data: Data)?
     @State private var headersOpen = true
 
     private var info: MessageInfo { exchange.message(side) }
+    private var key: String { "\(exchange.id)\(side)\(exchange.isFinished)" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -214,18 +215,18 @@ private struct MessageView: View {
             }.frame(maxHeight: headersOpen ? 260 : 130)
             Divider()
             if info.truncated { Label("Only the beginning was recorded (limit in Settings).", systemImage: "scissors").font(.callout).padding(6) }
-            if let content {
+            // Not that of the exchange chosen before.
+            if let content = content.flatMap({ $0.of == key ? $0.data : nil }) {
                 if content.isEmpty { ContentUnavailableView("No body", systemImage: "doc") } else {
-                    BodyView(data: content, type: exchange.proto == .dns ? "application/dns-message" : info.contentType, name: exchange.path, isMail: exchange.proto.isMail, setField: exchange.proto.isHTTP ? { model.makeRule(setting: $0, to: $1, in: side, from: exchange) } : nil).id("\(exchange.id)\(side)\(content.count)")
+                    BodyView(data: content, type: exchange.proto == .dns ? "application/dns-message" : info.contentType, name: exchange.path, isMail: exchange.proto.isMail, encoding: info.headers.first("grpc-encoding"), setField: exchange.proto.isHTTP ? { model.makeRule(setting: $0, to: $1, in: side, from: exchange) } : nil).id("\(exchange.id)\(side)\(content.count)")
                 }
             } else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
         }
-        .task(id: "\(exchange.id)\(side)\(exchange.isFinished)") {
-            let (e, side, store) = (exchange, side, store)
-            content = nil
+        .task(id: key) {
+            let (e, side, store, key) = (exchange, side, store, key)
             let loaded = await Task.detached { store.body(e, side) }.value
             // Another exchange may have been chosen meanwhile, and be shown already.
-            if !Task.isCancelled { content = loaded }
+            if !Task.isCancelled { content = (key, loaded) }
         }
     }
 }
@@ -240,14 +241,14 @@ enum BodyFormat: String, CaseIterable, Identifiable {
         var out: [BodyFormat] = []
         if isMail || type.hasPrefix("multipart/") { out.append(.parts) }
         if type.contains("x-www-form-urlencoded") { out.append(.form) }
-        if let first = d.first(where: { ![0x20, 0x0A, 0x0D, 0x09].contains($0) }), first == 0x7B || first == 0x5B, (try? JSONSerialization.jsonObject(with: d)) != nil { out += d.count < 5 << 20 ? [.json, .tree] : [.json] }
+        if let first = d.first(where: { ![0x20, 0x0A, 0x0D, 0x09].contains($0) }), first == 0x7B || first == 0x5B, JSONValue.objects(d) != nil { out += d.count < 5 << 20 ? [.json, .tree] : [.json] }
         if type.hasPrefix("text/event-stream"), d.count < 16 << 20 { out.append(.events) }
         if !type.contains("html"), !type.hasPrefix("image/"), XML.pretty(d) != nil { out.append(.xml) }
         if type == "application/dns-message" { out.append(.dns) }
         if found.hasPrefix("image/") || type.hasPrefix("image/") { out.append(.image) }
         if found == "application/pdf" { out.append(.pdf) }
         if type.contains("protobuf") || type.contains("grpc") { out.append(.protobuf) }
-        let isText = TextDecoding.string(d.prefix(64 * 1024), contentType: type) != nil
+        let isText = TextDecoding.isText(d, contentType: type, limit: 64 * 1024)
         out += isText ? [.text, .hex] : [.hex, .text]
         if !isText, !out.contains(.protobuf), d.count < 1 << 20, Protobuf.describe(d) != nil { out.append(.protobuf) }
         return out
@@ -261,6 +262,8 @@ struct BodyView: View {
     var type: String?
     var name: String
     var isMail = false
+    /// How gRPC messages are compressed.
+    var encoding: String?
     /// Makes a rule from a path and a JSON value. Nil where rules cannot change the content.
     var setField: ((String, String) -> Void)?
     @State private var chosen: BodyFormat?
@@ -307,7 +310,7 @@ struct BodyView: View {
         case .parts: PartsView(data: data, type: type, isMail: isMail)
         case .image: if let i = NSImage(data: data) { Image(nsImage: i).resizable().scaledToFit().frame(maxWidth: i.size.width, maxHeight: i.size.height).padding() } else { ContentUnavailableView("This image cannot be shown", systemImage: "photo") }
         case .pdf: PDFPreview(data: data)
-        case .protobuf: LazyText { [data, type] in (type?.lowercased().contains("grpc") == true ? Protobuf.describeGRPC(data) : nil) ?? Protobuf.describe(data) ?? "Not protobuf" }.id(f)
+        case .protobuf: LazyText { [data, type, encoding] in (type?.lowercased().contains("grpc") == true ? Protobuf.describeGRPC(data, encoding: encoding) : nil) ?? Protobuf.describe(data) ?? "Not protobuf" }.id(f)
         case .text: LazyText { [data, type] in TextDecoding.string(data, contentType: type) ?? String(decoding: data, as: UTF8.self) }.id(f)
         case .hex: LazyText { [data] in HexDump.text(data, limit: 512 * 1024) }.id(f)
         }
@@ -349,7 +352,9 @@ private struct JSONTree: View {
     var data: Data
     var setField: ((String, String) -> Void)?
 
-    private struct Node: Identifiable {
+    @State private var nodes: [Node]?
+
+    private struct Node: Identifiable, Sendable {
         var id: String; var name: String; var value: String
         /// Nil below an empty key, which paths cannot name.
         var path: String?
@@ -358,7 +363,7 @@ private struct JSONTree: View {
         var children: [Node]?
     }
 
-    private static func node(_ name: String, _ v: Any, _ id: String, _ path: String?, _ every: String?, inList: Bool = false) -> Node {
+    nonisolated private static func node(_ name: String, _ v: Any, _ id: String, _ path: String?, _ every: String?, inList: Bool = false) -> Node {
         func below(_ p: String?, _ step: String?) -> String? { p.flatMap { p in step.map { p.isEmpty ? $0 : p + "." + $0 } } }
         var n = Node(id: id, name: name, value: "\(v)", path: path, everyItem: every == path ? nil : every, anywhere: inList ? nil : JSONPath.escape(name).map { "**." + $0 })
         if let d = v as? [String: Any] {
@@ -373,12 +378,27 @@ private struct JSONTree: View {
         return n
     }
 
+    /// An object or a list as JSON: the row itself only says how much is in it.
+    private static func json(_ id: String, in data: Data) -> String? {
+        var v = JSONValue.objects(data)
+        for step in id.components(separatedBy: "\u{1}").dropFirst() {
+            if let a = v as? [Any] { v = Int(step).flatMap { a.indices.contains($0) ? a[$0] : nil } } else { v = (v as? [String: Any])?[step] }
+        }
+        return v.flatMap { try? JSONSerialization.data(withJSONObject: $0, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes, .fragmentsAllowed]) }.map { String(decoding: $0, as: UTF8.self) }
+    }
+
     var body: some View {
-        if let object = try? JSONSerialization.jsonObject(with: data) {
-            List(Self.node("root", object, "$", "", "").children ?? [], children: \.children) { n in
+        // Beside the main thread: a few megabytes take seconds.
+        if nodes == nil {
+            ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity).task {
+                let data = data
+                nodes = await Task.detached { JSONValue.objects(data).flatMap { Self.node("root", $0, "$", "", "").children } ?? [] }.value
+            }
+        } else {
+            List(nodes ?? [], children: \.children) { n in
                 HStack(alignment: .top) { Text(n.name).foregroundStyle(.secondary); Text(n.value).textSelection(.enabled).lineLimit(6) }.font(.system(.callout, design: .monospaced))
                     .contextMenu {
-                        Button("Copy Value") { Pasteboard.copy(n.value) }
+                        Button("Copy Value") { Pasteboard.copy(n.children == nil ? n.value : Self.json(n.id, in: data) ?? n.value) }
                         if let path = n.path { Button("Copy Path") { Pasteboard.copy(path) } }
                         if let setField, n.children == nil, let path = n.path {
                             Divider()
@@ -493,7 +513,7 @@ private struct ChangesView: View {
         VStack(alignment: .leading) {
             ForEach(Side.allCases.filter { exchange.original($0) != nil }, id: \.self) { side in
                 Text(side == .request ? "Request: sent by the app (−), passed on (+)" : "Response: from the server (−), passed on (+)").font(.headline).padding([.top, .horizontal], 8)
-                DiffText { [exchange, store] in TextDiff.lines(Self.text(exchange, store, side, original: true), Self.text(exchange, store, side, original: false)) }.id("\(exchange.id)\(side)")
+                DiffText { [exchange, store] in TextDiff.lines(Self.text(exchange, store, side, original: true), Self.text(exchange, store, side, original: false)) }.id("\(exchange.id)\(side)\(exchange.isFinished)")
             }
         }
     }

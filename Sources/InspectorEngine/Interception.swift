@@ -15,6 +15,8 @@ public protocol Interceptor: AnyObject, Sendable {
     func needsBody(_ exchange: Exchange, _ side: Side) -> Bool
     /// Whether it wants to see this side at all, body or not.
     func wants(_ exchange: Exchange, _ side: Side) -> Bool
+    /// What it will make of the head, when it does not need the body. Nil when the message goes no further.
+    func foresee(_ exchange: Exchange, _ side: Side) -> Exchange?
     func request(_ request: EditableRequest, _ exchange: inout Exchange, client: ClientLink) async -> RequestOutcome
     func response(_ response: EditableResponse, _ exchange: inout Exchange, request: Data, client: ClientLink) async -> ResponseOutcome
     /// The same for the messages of a WebSocket, once it is open.
@@ -30,6 +32,7 @@ public enum MessageOutcome: Sendable {
 }
 
 public extension Interceptor {
+    func foresee(_ exchange: Exchange, _ side: Side) -> Exchange? { exchange }
     func wantsMessages(_ exchange: Exchange, _ side: Side) -> Bool { false }
     func message(_ data: Data, _ exchange: inout Exchange, _ side: Side, client: ClientLink) async -> MessageOutcome { .forward(data) }
 }
@@ -49,7 +52,16 @@ public final class InterceptorChain: Sendable {
     private var active: [Interceptor] { state.withLock { $0.enabled ? $0.interceptors : [] } }
 
     func wants(_ e: Exchange, _ side: Side) -> Bool { active.contains { $0.wants(e, side) } }
-    func needsBody(_ e: Exchange, _ side: Side) -> Bool { active.contains { $0.wants(e, side) && $0.needsBody(e, side) } }
+    /// One that waits for what an earlier one makes of the message (a status set by a rule, say) gets its body too.
+    func needsBody(_ e: Exchange, _ side: Side) -> Bool {
+        var now = e
+        for i in active where i.wants(now, side) {
+            if i.needsBody(now, side) { return true }
+            guard let next = i.foresee(now, side) else { return false }
+            now = next
+        }
+        return false
+    }
 
     func wantsMessages(_ e: Exchange, _ side: Side) -> Bool { active.contains { $0.wantsMessages(e, side) } }
     func message(_ data: Data, _ e: inout Exchange, _ side: Side, client: ClientLink) async -> MessageOutcome {
@@ -65,7 +77,7 @@ public final class InterceptorChain: Sendable {
 
     func request(_ request: EditableRequest, _ e: inout Exchange, client: ClientLink) async -> RequestOutcome {
         var current = request
-        for i in active where i.wants(e, .request) {
+        for i in active where i.wants(e.with(current), .request) {
             switch await i.request(current, &e, client: client) {
             case .forward(let next): current = next
             case let other: return other
@@ -76,7 +88,7 @@ public final class InterceptorChain: Sendable {
 
     func response(_ response: EditableResponse, _ e: inout Exchange, request: Data, client: ClientLink) async -> ResponseOutcome {
         var current = response
-        for i in active where i.wants(e, .response) {
+        for i in active where i.wants(e.with(current), .response) {
             switch await i.response(current, &e, request: request, client: client) {
             case .forward(let next): current = next
             case let other: return other
@@ -107,14 +119,14 @@ extension Exchange {
     mutating func record(_ rule: Rule, _ missing: [String], _ side: Side) {
         if missing.count < rule.actions.count { appliedRules.append(rule.name) }
         guard !missing.isEmpty else { return }
-        let text = "Rule “\(rule.name)”: no JSON field \(missing.map { "“\($0)”" }.joined(separator: ", ")) in the \(side.rawValue)"
+        let text = "Rule “\(rule.name)”: no \(missing.joined(separator: ", no ")) in the \(side.rawValue)"
         note = [note, text].compactMap { $0 }.joined(separator: "; ")
     }
 }
 
 /// Decides without the body when the filter allows it: true may turn into "no match" once the body is there.
 private func mayMatch(_ filter: FilterNode, _ e: Exchange) -> Bool {
-    filter.needsBody || FilterEvaluator.early(filter, e) != false
+    FilterEvaluator.early(filter, e) != false
 }
 
 public final class RuleInterceptor: Interceptor {
@@ -128,14 +140,31 @@ public final class RuleInterceptor: Interceptor {
     private func candidates(_ e: Exchange, _ side: Side) -> [Rule] {
         rules.filter { $0.enabled && $0.side == side && !$0.actions.isEmpty && mayMatch($0.filter, e) }
     }
+    private func inOrder(_ side: Side) -> [Rule] { rules.filter { $0.enabled && $0.side == side && !$0.actions.isEmpty } }
     public func wants(_ e: Exchange, _ side: Side) -> Bool { !candidates(e, side).isEmpty }
-    public func needsBody(_ e: Exchange, _ side: Side) -> Bool {
-        candidates(e, side).contains { rule in rule.filter.needsBody || FilterEvaluator.early(rule.filter, e) == nil || rule.actions.contains { $0.needsBody(side) } }
+    public func needsBody(_ e: Exchange, _ side: Side) -> Bool { walk(e, side).needsBody }
+    public func foresee(_ e: Exchange, _ side: Side) -> Exchange? { walk(e, side).after }
+
+    /// The rules one after another on the head alone, up to the first that needs the body: each sees what those before it made.
+    private func walk(_ e: Exchange, _ side: Side) -> (needsBody: Bool, after: Exchange?) {
+        var now = e
+        for rule in inOrder(side) where mayMatch(rule.filter, now) {
+            if FilterEvaluator.early(rule.filter, now) == nil || rule.actions.contains(where: { $0.needsBody(side) }) { return (true, now) }
+            if rule.actions.contains(where: \.endsMessage) { return (false, nil) }
+            if side == .request {
+                let r = EditableRequest(method: now.method, scheme: now.scheme, host: now.host, port: now.port, target: now.target, headers: now.request.headers, body: Data())
+                if case .forward(let next) = RuleEngine.apply(rule.actions, to: r).0 { now = now.with(next) }
+            } else {
+                let r = EditableResponse(status: now.status ?? 0, headers: now.response.headers)
+                if case .forward(let next) = RuleEngine.apply(rule.actions, to: r).0 { now = now.with(next) }
+            }
+        }
+        return (false, now)
     }
 
     public func request(_ request: EditableRequest, _ e: inout Exchange, client: ClientLink) async -> RequestOutcome {
         var r = request
-        for rule in candidates(e, .request) {
+        for rule in inOrder(.request) {
             let body = r.body
             guard FilterEvaluator.matches(rule.filter, FilterSubject.live(e.with(r)) { $0 == .request ? body : Data() }) else { continue }
             let (outcome, delay, missing) = RuleEngine.apply(rule.actions, to: r)
@@ -149,7 +178,7 @@ public final class RuleInterceptor: Interceptor {
 
     public func response(_ response: EditableResponse, _ e: inout Exchange, request: Data, client: ClientLink) async -> ResponseOutcome {
         var r = response
-        for rule in candidates(e, .response) {
+        for rule in inOrder(.response) {
             let body = r.body
             guard FilterEvaluator.matches(rule.filter, FilterSubject.live(e.with(r)) { $0 == .request ? request : body }) else { continue }
             let (outcome, delay, missing) = RuleEngine.apply(rule.actions, to: r)

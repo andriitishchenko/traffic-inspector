@@ -15,7 +15,7 @@ struct SessionsView: View {
                 HStack {
                     Button("New Session") { model.newSession(); refresh() }
                     Button("Save Current Session…") { if let live = model.live { SessionFiles.saveSession(live, model: model) } }
-                    Button("Open…") { SessionFiles.open { openWindow(id: "session", value: $0) } }
+                    Button("Open…") { SessionFiles.open { openWindow(id: "session", value: $0); refresh() } }
                     Button("Import HAR…") { SessionFiles.importHAR(model) { openWindow(id: "session", value: $0); refresh() } }
                 }
             }
@@ -37,7 +37,7 @@ struct SessionsView: View {
         }
         .onAppear(perform: refresh)
         .confirmationDialog("Delete the session “\(toDelete?.deletingPathExtension().lastPathComponent ?? "")”?", isPresented: Binding(get: { toDelete != nil }, set: { if !$0 { toDelete = nil } })) {
-            Button("Delete", role: .destructive) { if let u = toDelete { SessionLibrary.delete(u) }; refresh() }
+            Button("Delete", role: .destructive) { if let u = toDelete { model.attempt { try SessionLibrary.remove(u) } }; refresh() }
         } message: { Text("This cannot be undone.") }
     }
     private func refresh() { files = SessionLibrary.list() }
@@ -95,7 +95,6 @@ private struct ExportSheet: View {
     var traffic: TrafficModel
     @State private var what = What.visible
     @State private var format = "har"
-    @State private var redact = true
     @State private var working = false
     @State private var problem: String?
     enum What { case visible, selected, all }
@@ -113,11 +112,7 @@ private struct ExportSheet: View {
                 Text("The whole session (\(traffic.exchanges.count))").tag(What.all)
             }.pickerStyle(.radioGroup)
             Picker("Format", selection: $format) { ForEach(ExporterRegistry.all, id: \.id) { Text($0.name).tag($0.id) } }
-            if exporter.redacts {
-                Toggle("Replace passwords, tokens and cookies", isOn: $redact)
-                Text(redact ? "Known kinds of secrets are replaced. Mail, files and free text are written as they are: look through them before you pass them on." : "The file will hold working passwords and session cookies.")
-                    .font(.callout).foregroundStyle(redact ? Color.secondary : .red)
-            } else { Text("Written as they are, with everything they contain.").font(.callout).foregroundStyle(.orange) }
+            Text("Everything is written as it was sent, passwords and session cookies too.").font(.callout).foregroundStyle(.secondary)
             if let problem { Text(problem).foregroundStyle(.red) }
             HStack {
                 if working { ProgressView().controlSize(.small) }
@@ -131,11 +126,11 @@ private struct ExportSheet: View {
     private func export() {
         let x = exporter
         guard let url = SessionFiles.destination(name: "traffic" + (x.fileExtension.map { ".\($0)" } ?? "")) else { return }
-        let list = chosen, store = traffic.store, redact = redact && x.redacts
+        let list = chosen, store = traffic.store
         working = true
         Task {
             do {
-                try await Task.detached { try ExporterRegistry.export(list, with: x.id, from: store, redact: redact, to: url) }.value
+                try await Task.detached { try ExporterRegistry.export(list, with: x.id, from: store, to: url) }.value
                 NSWorkspace.shared.activateFileViewerSelecting([url])
                 dismiss()
             } catch { problem = error.localizedDescription }
@@ -155,7 +150,7 @@ enum SessionFiles {
         return p.runModal() == .OK ? p.url : nil
     }
     static func save(_ data: Data, name: String) {
-        guard let u = destination(name: (name as NSString).lastPathComponent) else { return }
+        guard let u = destination(name: AppModel.fileName(name)) else { return }
         AppModel.shared.attempt { try data.write(to: u, options: .atomic) }
     }
     static func choose(_ types: [UTType] = []) -> URL? {
@@ -200,6 +195,8 @@ enum SessionFiles {
         guard let u = destination(name: "session.\(SessionStore.fileExtension)"),
               let word = password("Protect the file with a password?", "The session holds everything that was recorded, passwords included. Leave empty for a file that anybody can open.") else { return }
         model.engine?.recorder.flush()
+        // While the panels were open nothing came into the list.
+        model.tick()
         model.rememberView()
         let store = t.store, list = t.exchanges.filter(\.isFinished), profile = model.profile
         Task {
@@ -210,6 +207,8 @@ enum SessionFiles {
                     try? store.setProfile(profile)
                     try store.copy(list, to: plain)
                     let ready = word.isEmpty ? plain : InspectorPaths.sessions.appendingPathComponent(".sealed-\(UUID().uuidString)")
+                    // Still there only when it could not be moved.
+                    defer { SessionLibrary.delete(ready) }
                     if !word.isEmpty { try SessionArchive.encrypt(plain, to: ready, password: word) }
                     // The save panel has already asked about replacing.
                     try SessionLibrary.move(ready, to: u)

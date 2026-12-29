@@ -31,7 +31,7 @@ public enum AnalyzerRegistry {
         for (side, body) in [(Side.request, request), (.response, response)] where !body.isEmpty {
             let files = FileInspector.files(in: e, side: side, body: body)
             // Binary bodies would only fill the index with noise.
-            if e.proto.isMail || TextDecoding.string(TextDecoding.start(of: body, searchable), contentType: e.message(side).contentType) != nil {
+            if e.proto.isMail || TextDecoding.isText(body, contentType: e.message(side).contentType, limit: searchable) {
                 parts.append(String(SearchText.body(e, side: side, body: body, limit: searchable).prefix(searchable)))
                 if !e.proto.isMail { parts += plain(Data(body.prefix(searchable))) }
             }
@@ -120,7 +120,7 @@ public enum PinningVerdict: String, Codable, CaseIterable, Sendable {
         case .authorityNotTrusted: return "Trust the certificate authority in Setup, then restart the app."
         case .ownTrustStore: return "The app refuses every host. Add our certificate to its own store (Firefox, Java, Node.js and Python have one), or it pins everything."
         case .likelyPinned: return "The app accepts our certificate for other hosts but not for this one. This host is relayed without inspection."
-        case .unclear: return "Only one host was seen so far. Use more of the app, then look again."
+        case .unclear: return "Too little was seen so far. Use more of the app, then look again."
         }
     }
 }
@@ -141,6 +141,9 @@ public final class PinningTracker: @unchecked Sendable {
     private struct Client: Hashable { var app: String, id: String }
     private struct Handshakes {
         var accepted = 0, refused = 0
+        /// An alert says it plainly. Hanging up without a word counts once for connections side by side: apps open some ahead of need.
+        var alerts = 0, hangUps = 0, lastHangUp = -TimeInterval.infinity
+        var isRefusal: Bool { accepted == 0 && (alerts > 0 || hangUps > 1) }
         /// Set while the host passes untouched.
         var bypassedAt: TimeInterval?
         /// How long, before the next try; nil: for good.
@@ -155,8 +158,9 @@ public final class PinningTracker: @unchecked Sendable {
 
     public init(now: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) { self.now = now }
 
-    /// `client` tells the programs behind one name apart.
-    public func record(app: String, client: String = "", host: String, _ result: HandshakeResult) {
+    public var time: TimeInterval { now() }
+    /// `client` tells the programs behind one name apart. `began`: the connection, by `time`.
+    public func record(app: String, client: String = "", host: String, began: TimeInterval? = nil, _ result: HandshakeResult) {
         lock.withLock {
             let c = Client(app: app, id: client)
             var h = clients[c]?[host] ?? Handshakes()
@@ -164,7 +168,10 @@ public final class PinningTracker: @unchecked Sendable {
                 h.accepted += 1
                 h.bypassedAt = nil
                 if trustedSince[c] == nil { trustedSince[c] = now() }
-            } else { h.refused += 1 }
+            } else {
+                h.refused += 1
+                if result != .refused("closed") { h.alerts += 1 } else if began ?? now() >= h.lastHangUp { h.hangUps += 1; h.lastHangUp = now() }
+            }
             clients[c, default: [:]][host] = h
             var row = rows[app + "|" + host] ?? Row(app: app, host: host)
             switch result {
@@ -176,7 +183,7 @@ public final class PinningTracker: @unchecked Sendable {
     }
     /// Hanging up without an alert may be anything: true only when it keeps happening.
     public func keepsRefusing(app: String, client: String = "", host: String) -> Bool {
-        lock.withLock { clients[Client(app: app, id: client)]?[host].map { $0.accepted == 0 && $0.refused > 1 } ?? false }
+        lock.withLock { clients[Client(app: app, id: client)]?[host]?.isRefusal ?? false }
     }
 
     /// From now on this client's connections to the host pass untouched.
@@ -227,6 +234,7 @@ public final class PinningTracker: @unchecked Sendable {
         lock.withLock {
             guard let row = rows[app + "|" + host] else { return .unclear }
             if row.accepted > 0 { return .intercepted }
+            guard clients.contains(where: { $0.key.app == app && $0.value[host]?.isRefusal == true }) else { return .unclear }
             let others = rows.values.filter { $0.app == app && $0.host != host }
             // Another host accepted is proof that the app trusts our authority, whatever the system says.
             if others.contains(where: { $0.accepted > 0 }) { return .likelyPinned }

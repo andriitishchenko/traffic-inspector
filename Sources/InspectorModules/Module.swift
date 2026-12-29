@@ -20,6 +20,8 @@ public struct ModuleRecord: Codable, Hashable, Identifiable, Sendable {
     public init(kind: String, source: String, title: String, at: Date = Date(), direction: Direction = .none, data: Data = Data(), fields: [Header] = [], key: String? = nil) {
         (self.kind, self.source, self.title, self.at, self.direction, self.data, self.fields, self.key) = (kind, source, title, at, direction, data, fields, key)
     }
+    /// The title of bytes that are no text.
+    public static func hex(_ d: Data) -> String { d.prefix(32).map { String(format: "%02x", $0) }.joined(separator: " ") }
 }
 
 /// The records of a module, oldest first. In memory; what is to stay is exported.
@@ -64,7 +66,11 @@ public final class RecordLog {
     public func export(_ filter: RecordFilter = RecordFilter("")) throws -> Data { try Self.encode(records.filter(filter.matches)) }
     public nonisolated static func encode(_ records: [ModuleRecord]) throws -> Data {
         let e = JSONEncoder()
-        e.dateEncodingStrategy = .iso8601
+        // A device sends many lines a second.
+        e.dateEncodingStrategy = .custom { d, to in
+            var c = to.singleValueContainer()
+            try c.encode(d.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
+        }
         e.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         var out = Data()
         for r in records { out += try e.encode(r) + Data([0x0A]) }
@@ -92,8 +98,7 @@ public struct RecordFilter: Sendable {
 
     private static func matches(_ t: Term, _ r: ModuleRecord) -> Bool {
         guard let name = t.name else {
-            return ([r.kind, r.source, r.title] + r.fields.map(\.value)).contains { $0.lowercased().contains(t.value) }
-                || !r.data.isEmpty && String(decoding: r.data, as: UTF8.self).lowercased().contains(t.value)
+            return says(t.value, r)
         }
         let values: [String]
         switch name {
@@ -102,13 +107,20 @@ public struct RecordFilter: Sendable {
         case "title": values = [r.title]
         case "direction": values = [r.direction.rawValue]
         case "size": values = [String(r.data.count)]
-        default: values = r.fields.all(name)
+        default:
+            values = r.fields.all(name)
+            // Devices write `wifi: connected`: without such a field it is text to look for.
+            if values.isEmpty { return says(name + ":" + t.value, r) }
         }
         if t.value.isEmpty || t.value == "*" { return values.contains { !$0.isEmpty } }
         if let sign = t.value.first, sign == ">" || sign == "<", let limit = Double(t.value.dropFirst()) {
             return values.contains { v in Double(v).map { sign == ">" ? $0 > limit : $0 < limit } ?? false }
         }
         return values.contains { $0.lowercased().contains(t.value) }
+    }
+    private static func says(_ text: String, _ r: ModuleRecord) -> Bool {
+        ([r.kind, r.source, r.title] + r.fields.map(\.value)).contains { $0.lowercased().contains(text) }
+            || !r.data.isEmpty && String(decoding: r.data, as: UTF8.self).lowercased().contains(text)
     }
 }
 
@@ -160,7 +172,7 @@ extension InspectorModule {
 
     /// The number of records read.
     public func importFile(_ url: URL) async throws -> Int {
-        let found = try await Task.detached { [self] in
+        let url = url.resolvingSymlinksInPath(), found = try await Task.detached { [self] in
             let about = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
             // A pipe or a device would be read without end.
             guard about.isRegularFile == true else { throw ModuleError("Not a file") }

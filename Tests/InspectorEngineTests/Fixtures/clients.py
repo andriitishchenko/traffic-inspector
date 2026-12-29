@@ -129,6 +129,39 @@ elif what in ("postgres", "postgres-refusing"):
     s.sendall(struct.pack(">II", 17, 196608) + b"user\0me\0\0")
     out = {"got": s.recv(100).decode("latin1")}
     out["issuer"] = b"Test servers" in s.getpeercert(True)
+elif what in ("ftp", "ftps"):  # files that begin like other protocols; the server's address in the answer is a wrong one
+    import ftplib, io
+
+    class FTP(ftplib.FTP):
+        def connect(self):
+            self.sock = connect("ftp.test", 21)
+            self.af, self.file = self.sock.family, self.sock.makefile("r", encoding=self.encoding)
+            self.welcome = self.getresp()
+
+        def ntransfercmd(self, cmd, rest=None):
+            s = connect("127.0.0.1", self.makepasv()[1])
+            self.sendcmd(cmd)
+            return (context.wrap_socket(s, server_hostname="ftp.test") if what == "ftps" else s), None
+
+    out, f, started = {}, FTP(), time.time()
+    f.connect()
+    if what == "ftps":
+        f.sendcmd("AUTH TLS")
+        f.sock = context.wrap_socket(f.sock, server_hostname="ftp.test")
+        f.file = f.sock.makefile("r", encoding=f.encoding)
+    f.login("me", "password")
+    for passive in (0, 1):
+        f.af = socket.AF_INET6 if passive else socket.AF_INET
+        for i, text in enumerate(["REPORT of the year\r\n\r\nall well\r\n", "GET / HTTP/1.1\r\nHost: x\r\n\r\n", "+OK POP3 log\r\nmore\r\n", "220 SMTP\r\n", ""]):
+            got = io.BytesIO()
+            f.storbinary(f"STOR {passive}{i}.txt", io.BytesIO(text.encode()))
+            f.retrbinary(f"RETR {passive}{i}.txt", got.write)
+            out[f"{passive}{i}"] = got.getvalue() == text.encode()
+    f.quit()
+    out["seconds"] = time.time() - started
+elif what == "smtps-587":  # TLS from the start on a port for STARTTLS
+    s = SMTPS("mail.test", 25, context=context)
+    out = send(s)
 elif what == "odd-smtp":  # mail on a port that is not known for it
     s = SMTP("mail.test", 2600)
     s.starttls(context=context)

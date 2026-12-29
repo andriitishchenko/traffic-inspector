@@ -25,9 +25,9 @@ How it works inside: [ARCHITECTURE.md](ARCHITECTURE.md).
 | System proxy setting | Web traffic of apps that follow the Mac's proxy setting; mail and other protocols of apps that also use its SOCKS setting | Nothing |
 | Only what is pointed here | Programs, simulators and devices you set to the proxy, port 8899 (HTTP and SOCKS5) | Their setting |
 
-An app that is not chosen is never decrypted. While the engine is not running, the extension lets everything go direct.
+An app that is not chosen is never decrypted. While the engine is not running, or does not answer, the extension lets everything go direct. If the extension is switched off in System Settings, the app says so and stops.
 After an update of the app, the extension is brought up to date when the app opens. If macOS refuses, the older one goes on working, and **Setup** tells why.
-If the app crashes while the system proxy setting is in use, open it again: it puts the old setting back.
+If the app crashes while the system proxy setting is in use, the old setting comes back by itself a moment later. After a power failure, open the app: it puts the setting back.
 
 ## Finding things
 
@@ -53,7 +53,7 @@ Other values in base64, hex or compressed form get a **Decoded** tab: where each
 
 A filter only hides. What is captured at all is decided on **Apps and hosts**.
 
-A mail connection is a line of its own, `SESSION`, beside those of its messages: its **Messages** tab shows every command and answer, without passwords. Other protocols are lines with the method `STREAM`; when the protocol is recognized its name is the scheme, as in `scheme:postgres`.
+A mail connection is a line of its own, `SESSION`, beside those of its messages: its **Messages** tab shows every command and answer, logins too. Other protocols are lines with the method `STREAM`; when the protocol is recognized its name is the scheme, as in `scheme:postgres`.
 
 **Streams and sign-ins.** Group by "Stream or sign-in" to see a video with all its playlists, segments and keys, or the steps of an OAuth sign-in from the first page to the token, as one entry. `chain:` filters for one. Sign-ins of the same client are one entry.
 
@@ -75,10 +75,10 @@ A new module implements `InspectorModule` (Sources/InspectorModules) and is adde
 
 Nothing is changed until the wand in the toolbar is on, and it is off after every start of the app.
 
-- **Rules**: headers, cookies, URL, body, JSON fields, status, an answer without the server, delay, block. Right-click a request → **Change** makes one from it.
+- **Rules**: headers, cookies, URL, body, JSON fields, status, an answer without the server, delay, block. Right-click a request → **Change** makes one from it. They work from top to bottom: a later rule, and every breakpoint, sees what the earlier ones made of the message. A condition on the API format, the operation, files or sensitive data needs the whole body, as one on the body does.
 - **JSON fields**: in the **Tree** view of a body, right-click a value → **Always Set This Field…**, in every item of its list, or wherever the key appears. Paths can be typed too: `player.health`, `items.*.hp`, `**.health`; a backslash before a dot or asterisk that belongs to a key. If a message has no such field, its Overview says so.
 - **Breakpoints** hold a request or response until you let it go on, changed or not, or answer it yourself. They go on by themselves after a time limit; it stands still while you edit one, and **More Time** starts it again. When the app hangs up first, the message is dropped: it does not reach the server later.
-- **Anything contains** in a rule or breakpoint, or a plain word, looks everywhere in a message, without a size limit of its own: URL, headers, the body, files with their text (also PDF and Office), and inside what is written in base64, hex, `%40`, `\u0040`, gzip or zlib, also one in another: tokens (JWT), `Basic` logins, SAML. Also in the files of a ZIP, up to 16 MB of them. Not in encrypted content, and answers that never end (server-sent events, gRPC). To look into a body it must first arrive in full: add a domain, and other traffic is not slowed down.
+- **Anything contains** in a rule or breakpoint, or a plain word, looks everywhere in a message, without a size limit of its own: URL, headers, the body, files with their text (also PDF and Office), and inside what is written in base64, hex, `%40`, `\u0040`, gzip or zlib, also one in another: tokens (JWT), `Basic` logins, SAML. Also in the files of a ZIP, up to 16 MB of them. Not in encrypted content, and answers that never end (server-sent events, gRPC). Of these, and of a gRPC request or an answer in lines of JSON (NDJSON) that has not ended after two seconds, a rule can change the head or replace the whole body. To look into a body it must first arrive in full: add a domain, and other traffic is not slowed down.
 - **WebSocket**: rules and breakpoints work on single messages, up to 4 MB, if their filter asks for content: **Anything contains**, or a condition on the body. A filter of only a domain is about the connection. Of the actions, those on the body, delay and block count; a blocked or aborted message is dropped and the connection stays. While one is held, those behind it wait too. The list of messages shows the original and what was sent.
 - **Bad network**: loss, latency, speed, broken connections, outages, no DNS; by app, host or device. A proxy cannot lose the TCP packets of this Mac's apps, so the pauses that loss causes are imitated. Real packets are lost for devices on the VPN, and for the whole Mac with **Lose Real Packets** (asks for an administrator).
 - **Mail** goes through the same rules: a blocked message is refused with an error, and the server never gets it.
@@ -103,7 +103,7 @@ The proxy setting covers one Wi-Fi network and the apps that respect it. The VPN
 
 Every device has its own link and secret, and appears in the traffic under its name. Do not give one link to two devices: the second would push the first out. The page comes over plain HTTP, so open it in a network you trust. **Remove** ends the device's connection at once. Stop, or quitting the app, tells the devices to disconnect.
 
-The VPN uses UDP ports 500 and 4500 of this Mac and serves the local network only. It cannot run next to another VPN server on this Mac.
+The VPN uses UDP ports 500 and 4500 of this Mac and serves the local network only. It cannot run next to another VPN server on this Mac. The VPN and WireGuard servers run only while **Accept devices from the local network** is on.
 
 ## SSL pinning
 
@@ -122,7 +122,7 @@ Then ask in your own words: *"Look at what Slack sends while I open a channel, a
 
 You are still asked by macOS to trust the certificate and to approve the extension.
 
-- **Secrets**: known kinds of passwords, tokens and cookies are hidden from agents (can be switched off). In FTP, MQTT, Redis, PostgreSQL, NATS, AMQP and XMPP the password shows as asterisks. They can still repeat a recorded request: the app puts the secrets in, but only for the same server. Mail, files, free text and passwords in other binary protocols are not hidden. What an agent reads goes to the company behind it.
+- **Nothing is hidden**: agents see everything decrypted, passwords, tokens and cookies too, and what an agent reads goes to the company behind it. Exported files hold them as well: look through a file before you pass it on.
 - **Files**: agents write exports to, and let rules read files from, only `Agent Files` in the data folder.
 - An agent that can run commands on this Mac could open the session files directly. The choice on the page does not protect from that.
 

@@ -51,14 +51,20 @@ extension Exchange {
 
 /// Lines of two texts side by side, for comparing two requests or an edited message with the original.
 public enum TextDiff {
-    public enum Kind: Sendable { case same, removed, added }
+    /// `cut`: says how many lines are left out here.
+    public enum Kind: Sendable { case same, removed, added, cut }
     public struct Line: Identifiable, Sendable {
         public var id: Int
         public var kind: Kind
         public var text: String
     }
+    /// `limit`: for the part that differs, and for the equal lines before and after it.
     public static func lines(_ a: String, _ b: String, limit: Int = 5000) -> [Line] {
-        let old = Array(a.components(separatedBy: "\n").prefix(limit)), new = Array(b.components(separatedBy: "\n").prefix(limit))
+        let one = a.components(separatedBy: "\n"), two = b.components(separatedBy: "\n")
+        var start = 0, end = 0
+        while start < one.count, start < two.count, one[start] == two[start] { start += 1 }
+        while end < one.count - start, end < two.count - start, one[one.count - 1 - end] == two[two.count - 1 - end] { end += 1 }
+        let old = Array(one[start..<(one.count - end)].prefix(limit)), new = Array(two[start..<(two.count - end)].prefix(limit))
         var removed = Set<Int>(), added = Set<Int>()
         for change in new.difference(from: old) {
             switch change {
@@ -67,11 +73,18 @@ public enum TextDiff {
             }
         }
         var out: [Line] = [], i = 0, j = 0
+        func add(_ kind: Kind, _ text: String) { out.append(Line(id: out.count, kind: kind, text: text)) }
+        if start > limit { add(.cut, "\(start - limit) equal lines") }
+        one[..<start].suffix(limit).forEach { add(.same, $0) }
         while i < old.count || j < new.count {
-            if i < old.count, removed.contains(i) { out.append(Line(id: out.count, kind: .removed, text: old[i])); i += 1 }
-            else if j < new.count, added.contains(j) { out.append(Line(id: out.count, kind: .added, text: new[j])); j += 1 }
-            else { out.append(Line(id: out.count, kind: .same, text: i < old.count ? old[i] : new[j])); i += 1; j += 1 }
+            if i < old.count, removed.contains(i) { add(.removed, old[i]); i += 1 }
+            else if j < new.count, added.contains(j) { add(.added, new[j]); j += 1 }
+            else { add(.same, i < old.count ? old[i] : new[j]); i += 1; j += 1 }
         }
+        let left = max(one.count, two.count) - start - end - limit
+        if left > 0 { add(.cut, "\(left) more lines, which were not compared") }
+        one.suffix(end).prefix(limit).forEach { add(.same, $0) }
+        if end > limit { add(.cut, "\(end - limit) equal lines") }
         return out
     }
 }
@@ -112,9 +125,11 @@ public enum Protobuf {
                 guard let n = varint(), n <= UInt64(b.count - i) else { return nil }
                 let part = Data(b[i..<(i + Int(n))])
                 i += Int(n)
-                if let text = String(data: part, encoding: .utf8), !text.unicodeScalars.contains(where: { $0.value < 32 && ![9, 10, 13].contains($0.value) }) {
+                // A message with a text of 32 to 126 bytes first, an identifier say, would pass for text itself: its length is a printable character.
+                let nested = part.first == 0x0A ? describe(part, depth: depth + 1) : nil
+                if nested == nil, let text = String(data: part, encoding: .utf8), !text.unicodeScalars.contains(where: { $0.value < 32 && ![9, 10, 13].contains($0.value) }) {
                     lines.append("\(indent)\(field): \"\(text)\"")
-                } else if let inner = describe(part, depth: depth + 1) {
+                } else if let inner = nested ?? (part.first == 0x0A ? nil : describe(part, depth: depth + 1)) {
                     lines.append("\(indent)\(field) {\n\(inner)\n\(indent)}")
                 } else {
                     lines.append("\(indent)\(field): <\(part.count) bytes> \(part.prefix(32).map { String(format: "%02x", $0) }.joined())")
@@ -131,7 +146,8 @@ public enum Protobuf {
         var rest = data[...], out: [String] = [], room = 32 << 20
         while rest.count >= 5 {
             let h = [UInt8](rest.prefix(5)), n = h[1...].reduce(0) { $0 << 8 | Int($1) }
-            guard rest.count >= 5 + n else { return nil }
+            // The body is cut at the size limit, and a call may end in the middle of a message: those before it are still worth showing.
+            guard rest.count >= 5 + n else { return out.isEmpty || h[0] & 0x7E != 0 ? nil : out.joined(separator: "\n") + "\n‹message \(out.count + 1) is cut: \(rest.count - 5) of \(n) bytes›" }
             var message = Data(rest.dropFirst(5).prefix(n)), packed = h[0] == 1
             if packed, room > 0, let encoding, encoding != "identity", ContentCoding.canDecode(encoding) {
                 let open = ContentCoding.decode(message, encoding: encoding, limit: min(room, 16 << 20))
@@ -141,7 +157,7 @@ public enum Protobuf {
             out.append("message \(out.count + 1)\(packed ? " (compressed)" : "") {\n\(packed ? "<\(n) bytes>" : describe(message, depth: 1) ?? (n == 0 ? "" : "<\(n) bytes>"))\n}")
             rest = rest.dropFirst(5 + n)
         }
-        return out.isEmpty || !rest.isEmpty ? nil : out.joined(separator: "\n")
+        return out.isEmpty ? nil : out.joined(separator: "\n") + (rest.isEmpty ? "" : "\n‹\(rest.count) more bytes›")
     }
 }
 
@@ -199,8 +215,8 @@ public enum TrafficSummary {
                 var r = rows[k] ?? Row(key: k)
                 r.count += 1
                 if e.isFailure { r.failures += 1 }
-                r.sent += e.request.bodySize
-                r.received += e.response.bodySize
+                r.sent = r.sent.capped(plus: e.request.bodySize)
+                r.received = r.received.capped(plus: e.response.bodySize)
                 rows[k] = r
                 if let d = e.duration { let t = times[k] ?? (0, 0); times[k] = (t.total + d, t.n + 1) }
             }

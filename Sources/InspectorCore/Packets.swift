@@ -35,7 +35,9 @@ public struct DNSPacket: Hashable, Sendable {
 
     public init?(_ d: Data) {
         var r = ByteReader(d)
-        guard d.count >= 12, d.count <= 65535, r.u16() != nil, let flags = r.u16(), let asked = r.u16(), let count = r.u16(), r.u32() != nil, asked >= 1, asked < 10 else { return nil }
+        guard d.count >= 12, d.count <= 65535, r.u16() != nil, let flags = r.u16(), let asked = r.u16(), let count = r.u16(), r.u32() != nil,
+              // A server that could not read the question leaves it out.
+              asked >= 1 || flags & 0x8000 != 0, asked < 10 else { return nil }
         isAnswer = flags & 0x8000 != 0
         code = flags & 15
         for i in 0..<asked {
@@ -50,14 +52,14 @@ public struct DNSPacket: Hashable, Sendable {
         }
     }
 
-    public var question: String { "\(type) \(name)" }
+    public var question: String { type.isEmpty ? "" : "\(type) \(name)" }
     public var failure: String? {
         guard isAnswer, code != 0 else { return nil }
         return [1: "The question was malformed (FORMERR)", 2: "The name server failed (SERVFAIL)", 3: "No such name (NXDOMAIN)", 5: "The name server refused (REFUSED)"][code] ?? "DNS error \(code)"
     }
     public var text: String {
         let end = answers.isEmpty ? (isAnswer ? [failure ?? "No records of this type"] : []) : answers.map { "\($0.name)  \($0.type)  \($0.value)  (\($0.ttl) s)" }
-        return ([question] + end).joined(separator: "\n")
+        return ((type.isEmpty ? [] : [question]) + end).joined(separator: "\n")
     }
 
     private static func name(_ r: inout ByteReader) -> String? {
@@ -136,14 +138,14 @@ public enum Conversation {
 
     /// JSON-RPC over WebSocket: an answer has only the number of its request.
     private static func call(_ f: Frame, _ asked: inout [String: String]) -> String? {
-        guard f.data.count < 1 << 20, f.data.range(of: Data("\"jsonrpc\"".utf8)) != nil, let o = try? JSONSerialization.jsonObject(with: f.data) as? [String: Any] else { return nil }
+        guard f.data.count < 1 << 20, f.data.range(of: Data("\"jsonrpc\"".utf8)) != nil, let o = JSONValue.objects(f.data) as? [String: Any] else { return nil }
         // Both sides number their requests.
         let id = o["id"].map { "\($0)" }
         if let method = o["method"] as? String {
             if let id { asked["\(f.fromClient)\(id)"] = method }
             return "[\(method)]"
         }
-        return id.flatMap { asked["\(!f.fromClient)\($0)"] }.map { "[\(o["error"] == nil ? "answer to" : "error of") \($0)]" }
+        return id.flatMap { asked["\(!f.fromClient)\($0)"] }.map { "[\(o["error"] == nil || o["error"] is NSNull ? "answer to" : "error of") \($0)]" }
     }
 }
 
@@ -160,16 +162,18 @@ public enum MQTT {
             // Taken out, so that a packet in many pieces is not copied for each of them.
             var data = rest.removeValue(forKey: f.fromClient) ?? Data()
             data.append(f.data)
-            while !data.isEmpty {
-                var r = ByteReader(data.prefix(5))
-                guard let first = r.u8(), first >> 4 != 0 else { if out.isEmpty { return nil }; damaged(data, f); continue frames }
-                guard let length = r.variable() else { if data.count < 5 { break }; if out.isEmpty { return nil }; damaged(data, f); continue frames }
-                guard data.count >= r.at + length else { break }
-                let body = Data(data.dropFirst(r.at).prefix(length))
-                data = Data(data.dropFirst(r.at + length))
-                out.append(packet(first, body, &version, f, out.count + 1))
+            // The rest is copied once, not for each of thousands of small packets.
+            var at = 0
+            while at < data.count {
+                let left = data.dropFirst(at)
+                var r = ByteReader(left.prefix(5))
+                guard let first = r.u8(), first >> 4 != 0 else { if out.isEmpty { return nil }; damaged(Data(left), f); continue frames }
+                guard let length = r.variable() else { if left.count < 5 { break }; if out.isEmpty { return nil }; damaged(Data(left), f); continue frames }
+                guard left.count >= r.at + length else { break }
+                out.append(packet(first, Data(left.dropFirst(r.at).prefix(length)), &version, f, out.count + 1))
+                at += r.at + length
             }
-            rest[f.fromClient] = data
+            rest[f.fromClient] = at == 0 ? data : Data(data.dropFirst(at))
         }
         if let f = frames.last(where: { $0.kind == "end" }) { out.append(ReadMessage(id: out.count + 1, at: f.at, fromClient: f.fromClient, kind: "end", summary: String(decoding: f.data, as: UTF8.self), data: f.data)) }
         return out.isEmpty ? nil : out
@@ -183,11 +187,12 @@ public enum MQTT {
         switch first >> 4 {
         case 1:
             guard string(&r) != nil, let v = r.u8(), let flags = r.u8(), let alive = r.u16() else { break }
-            version = v
+            // The highest bit marks a bridge between brokers.
+            version = v & 0x7F
             skipProperties(&r)
             let client = string(&r) ?? ""
             summary = "client \(client)"
-            fields = [("version", v == 5 ? "5" : v == 4 ? "3.1.1" : v == 3 ? "3.1" : String(v)), ("client", client), ("keep_alive_seconds", String(alive))]
+            fields = [("version", version == 5 ? "5" : version == 4 ? "3.1.1" : version == 3 ? "3.1" : String(v)), ("client", client), ("keep_alive_seconds", String(alive))]
             if flags & 4 != 0 {
                 skipProperties(&r)
                 let topic = string(&r) ?? "", will = r.u16().flatMap { r.take($0) } ?? Data()

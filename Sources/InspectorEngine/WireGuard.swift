@@ -133,6 +133,7 @@ final class WireGuardServer: ChannelInboundHandler, @unchecked Sendable {
     var localPort: Int { channel?.localAddress?.port ?? port }
 
     func start() async throws {
+        guard (0...65535).contains(port) else { throw EngineError("There is no UDP port \(port). Choose one up to 65535 in Settings.") }
         do {
             channel = try await DatagramBootstrap(group: loop)
                 .channelOption(.recvAllocator, value: FixedSizeRecvByteBufferAllocator(capacity: 2048))

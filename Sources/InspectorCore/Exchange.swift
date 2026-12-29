@@ -234,3 +234,11 @@ public struct Frame: Codable, Hashable, Sendable, Identifiable {
         self.data = data
     }
 }
+
+extension Int {
+    /// Sizes come from files too, and a damaged one must not end the program.
+    public func capped(plus n: Int) -> Int {
+        let (sum, isOver) = addingReportingOverflow(n)
+        return isOver ? (n < 0 ? .min : .max) : sum
+    }
+}

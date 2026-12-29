@@ -12,6 +12,11 @@ public enum FlowHeaders {
     /// A connection to this host carries copies of an app's UDP (`DatagramCopy`). The extension passes on the originals itself, so the engine
     /// can neither delay nor lose them.
     public static let datagramHost = "inspector.datagrams"
+
+    /// The address as the engine can connect to it. A link-local one ("fe80::1%en0") leads nowhere without its interface; others go without.
+    public static func reachable(_ address: String) -> String {
+        address.lowercased().hasPrefix("fe80:") ? address : address.split(separator: "%").first.map(String.init) ?? address
+    }
 }
 
 /// A datagram as the extension tells the engine about it: direction, length of the address, port, length of the data, address, data.

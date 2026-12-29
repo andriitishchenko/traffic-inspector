@@ -38,6 +38,9 @@ struct ReplayWindow {
 ///
 /// Because TCP itself ends here, `NetworkConditions.lossPercent` loses real packets, which both sides then retransmit.
 final class TunnelNetwork: @unchecked Sendable {
+    /// Until where a loss is being made good; with none it goes along: more than 2 GB behind, it would look as if it were ahead.
+    static func recovery(_ recover: UInt32, confirmed una: UInt32) -> UInt32 { Int32(bitPattern: una &- recover) < 0 ? recover : una }
+
     static let mtu = 1280
 
     /// The device's addresses in the tunnel; the IPv6 one is what it writes from.
@@ -79,12 +82,28 @@ final class TunnelNetwork: @unchecked Sendable {
         pseudo.add16(UInt16(payload.count))
         let sum = Self.checksum(number == 1 ? body : pseudo + body)
         body.set16(checksum, sum == 0 && number == 17 ? 0xFFFF : sum)
-        var head = Data([0x45, 0])
-        head.add16(UInt16(20 + body.count))
-        head += [0, 0, 0x40, 0, 64, number, 0, 0]
-        head += from + device
-        head.set16(10, Self.checksum(head))
-        output(head + body)
+        let pieces = pieces(body, header: 20)
+        for (at, piece, isLast) in pieces {
+            var head = Data([0x45, 0])
+            head.add16(UInt16(20 + piece.count))
+            // In one piece it needs no number, and says that it is not to be taken apart.
+            head.add16(pieces.count == 1 ? 0 : UInt16(truncatingIfNeeded: cut))
+            head.add16(pieces.count == 1 ? 0x4000 : UInt16(at / 8) | (isLast ? 0 : 0x2000))
+            head += [64, number, 0, 0]
+            head += from + device
+            head.set16(10, Self.checksum(head))
+            output(head + piece)
+        }
+    }
+
+    /// How many packets were cut into pieces: the number that keeps the pieces of one together.
+    private var cut: UInt32 = 0
+    /// What fits into the tunnel at a time. All pieces but the last have a length that 8 divides.
+    private func pieces(_ body: Data, header: Int) -> [(at: Int, Data, isLast: Bool)] {
+        guard header + body.count > Self.mtu else { return [(0, body, true)] }
+        cut &+= 1
+        let most = (Self.mtu - header) / 8 * 8
+        return stride(from: 0, to: body.count, by: most).map { ($0, Data(body.dropFirst($0).prefix(most)), $0 + most >= body.count) }
     }
 
     private func send6(protocol number: UInt8, from: Data, _ payload: Data, checksum: Int) {
@@ -94,10 +113,18 @@ final class TunnelNetwork: @unchecked Sendable {
         pseudo += [0, 0, 0, number]
         let sum = Self.checksum(pseudo + body)
         body.set16(checksum, sum == 0 && number == 17 ? 0xFFFF : sum)
-        var head = Data([0x60, 0, 0, 0])
-        head.add16(UInt16(body.count))
-        head += [number, 64]
-        output(head + from + device6 + body)
+        let whole = 40 + body.count <= Self.mtu
+        for (at, piece, isLast) in pieces(body, header: whole ? 40 : 48) {
+            var head = Data([0x60, 0, 0, 0]), part = Data()
+            if !whole {
+                part += [number, 0]
+                part.add16(UInt16(at) | (isLast ? 0 : 1))
+                part.add32(cut)
+            }
+            head.add16(UInt16(part.count + piece.count))
+            head += [whole ? number : 44, 64]
+            output(head + from + device6 + part + piece)
+        }
     }
 
     /// Without the header there is less room for what is in the packet.
@@ -136,6 +163,8 @@ final class TunnelNetwork: @unchecked Sendable {
 
     /// Milliseconds until something unconfirmed is sent again, longer each time. Tests do not want to wait that long.
     var firstWait: Int64 = 300
+    /// How long a device may keep a connection that is over for the engine.
+    var lastWait: TimeAmount = .seconds(30)
 
     /// One IP packet from the device.
     func receive(_ p: Data) {
@@ -240,7 +269,8 @@ final class TunnelNetwork: @unchecked Sendable {
         let id = target + d[0..<4], address = destination.ipAddress ?? ""
         if port == 53 { lookups.asked(payload, flow: id, source: source(), server: address, scope: handler.services.settings().scope) }
         if let flow = datagrams[id] { flow.log?.add(payload, fromClient: true); return flow.send(payload) }
-        guard datagrams.count < 512 else { return lookups.closed(flow: id) }
+        // An app that speaks to very many others must not leave the device without names: the quietest makes room.
+        if datagrams.count >= 512 { datagrams.values.min { $0.used < $1.used }?.close() }
         var log: DatagramLog?
         if port != 53 {
             let source = self.source(), host = names[target] ?? address
@@ -271,7 +301,7 @@ final class TunnelNetwork: @unchecked Sendable {
     }
 
     private func reply(_ payload: Data, _ source: Data, _ from: UInt16, _ to: UInt16) {
-        guard payload.count <= Self.mtu - 8 - Self.headerSize(source) else { return }
+        guard payload.count <= 0xFFFF - 8 - Self.headerSize(source) else { return }
         var d = Data()
         d.add16(from)
         d.add16(to)
@@ -292,15 +322,14 @@ final class TunnelNetwork: @unchecked Sendable {
 /// The last names; a device that stays connected for weeks looks up any number of them.
 struct RecentNames {
     static let most = 10_000
-    private var known: [Data: String] = [:], order: [Data] = []
-    subscript(_ address: Data) -> String? { known[address] }
+    /// The older half goes as a whole; a name looked up again is among the new ones.
+    private var known: [Data: String] = [:], older: [Data: String] = [:]
+    subscript(_ address: Data) -> String? { known[address] ?? older[address] }
     mutating func add(_ address: Data, _ name: String) {
-        if known.updateValue(name, forKey: address) == nil { order.append(address) }
-        guard order.count > Self.most else { return }
-        for old in order.prefix(Self.most / 4) { known[old] = nil }
-        order.removeFirst(Self.most / 4)
+        if known.count >= Self.most / 2 { (known, older) = ([:], known) }
+        known[address] = name
     }
-    var count: Int { known.count }
+    var count: Int { known.count + older.count }
 }
 
 /// The little of DNS that is needed.
@@ -375,16 +404,22 @@ private final class DatagramFlow: ChannelInboundHandler, @unchecked Sendable {
         self.destination = destination
         self.onData = onData
         self.onClose = onClose
-        DatagramBootstrap(group: group).channelInitializer { $0.pipeline.addHandler(self) }
+        // What does not fit is cut off in silence, and a datagram may be this long.
+        DatagramBootstrap(group: group).channelOption(.recvAllocator, value: FixedSizeRecvByteBufferAllocator(capacity: 65_536)).channelInitializer { $0.pipeline.addHandler(self) }
             .bind(host: destination.protocol == .inet6 ? "::" : "0.0.0.0", port: 0).whenComplete { result in
-                guard case .success(let c) = result, !self.closed else { return self.close() }
+                // Later: without a free file this comes at once, when nobody holds the flow yet, and it would stay for good.
+                guard case .success(let c) = result else { return group.execute { self.close() } }
+                // Closed before there was a channel to close.
+                guard !self.closed else { return c.close(promise: nil) }
                 self.channel = c
                 self.waiting.forEach(self.write)
                 self.waiting = []
             }
         touch()
     }
+    private(set) var used = NIODeadline.now()
     private func touch() {
+        used = .now()
         idle?.cancel()
         idle = loop.scheduleTask(in: .seconds(idleSeconds)) { self.close() }
     }
@@ -480,6 +515,8 @@ private final class TunnelTCP: ChannelInboundHandler, @unchecked Sendable {
             .channelInitializer { channel in channel.eventLoop.makeCompletedFuture { box.stream = try ByteStream.attach(to: channel) } }
             .withConnectedSocket(fds[1]).whenSuccess { _ in
                 self.engineEnd = box.stream
+                // Our end alone cannot tell a closed one from one that only has no more to say.
+                box.stream!.channel.closeFuture.whenComplete { _ in self.engineGone = true; self.endIfDone() }
                 Task { await serve(box.stream!) }
             }
     }
@@ -583,7 +620,11 @@ private final class TunnelTCP: ChannelInboundHandler, @unchecked Sendable {
             if distance >= 0, distance < Self.window { abort(reset: false) }
             return
         }
-        if flags & 0x02 != 0 { if !established, channel != nil { sendSYN() }; return }
+        if flags & 0x02 != 0 {
+            // A device that forgot this connection and uses its port again: our number makes it reset the old one, then it asks again.
+            if established { acknowledge() } else if channel != nil { sendSYN() }
+            return
+        }
         guard flags & 0x10 != 0 else { return }
         let ack = s.be32(8)
         if !established {
@@ -607,7 +648,8 @@ private final class TunnelTCP: ChannelInboundHandler, @unchecked Sendable {
             next = next &+ 1
             channel?.close(mode: .output, promise: nil)
         }
-        if !body.isEmpty || flags & 0x01 != 0 { acknowledge() }
+        // A number from before is how a quiet device asks whether we are still here (keepalive).
+        if !body.isEmpty || flags & 0x01 != 0 || Self.before(sequence, next) { acknowledge() }
         pump()
         endIfDone()
     }
@@ -615,11 +657,18 @@ private final class TunnelTCP: ChannelInboundHandler, @unchecked Sendable {
     private func confirm(_ ack: UInt32, window: Int, empty: Bool) {
         let end = una &+ UInt32(flight) &+ (finSent ? 1 : 0)
         guard !Self.before(ack, una), !Self.before(end, ack) else { return }
-        let count = Int(ack &- una), sameWindow = window == peerWindow
+        let count = Int(ack &- una), sameWindow = window == peerWindow, reopened = peerWindow == 0 && window > 0
         peerWindow = window
         // A device that does not read for a while still answers: only silence ends the connection.
         if count > 0 || window == 0 { silent = 0 }
         if count == 0 {
+            if reopened, flight <= 1 {
+                // The byte that asked was thrown away, as a rule: again from there at once, not when the timer, slow by now, runs out.
+                (flight, finSent, retries) = (0, false, 0)
+                timer?.cancel()
+                timer = nil
+                return
+            }
             guard empty, sameWindow, flight > 0 || finSent else { return }
             duplicates += 1
             if duplicates == 3 {
@@ -638,7 +687,8 @@ private final class TunnelTCP: ChannelInboundHandler, @unchecked Sendable {
         if count > bytes { finSent = false; finAcknowledged = true }
         retries = 0
         // Several segments of one flight were lost: the next hole is known now.
-        if Self.before(una, recover), flight > 0 { resendFirst() }
+        recover = TunnelNetwork.recovery(recover, confirmed: una)
+        if recover != una, flight > 0 { resendFirst() }
         duplicates = 0
         congestion = min(4 * 1024 * 1024, congestion + (congestion < threshold ? bytes : max(1, mss * mss / congestion)))
         timer?.cancel()
@@ -685,7 +735,7 @@ private final class TunnelTCP: ChannelInboundHandler, @unchecked Sendable {
     }
     func channelInactive(context: ChannelHandlerContext) { finish(); engineGone = true; endIfDone() }
     func errorCaught(context: ChannelHandlerContext, error: Error) { context.close(promise: nil) }
-    private var engineGone = false
+    private var engineGone = false, isEnding = false
 
     private func finish() {
         guard !noMore, !finAcknowledged else { return }
@@ -697,7 +747,7 @@ private final class TunnelTCP: ChannelInboundHandler, @unchecked Sendable {
         guard !ended, finAcknowledged else { return }
         if finished { return end() }
         // The engine is done with it; the device may take a while, or never close.
-        if engineGone { loop.scheduleTask(in: .seconds(30)) { self.end() } }
+        if engineGone, !isEnding { isEnding = true; loop.scheduleTask(in: server.lastWait) { self.end() } }
     }
 
     func abort(reset: Bool = true) {

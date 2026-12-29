@@ -98,7 +98,7 @@ struct ScopeView: View {
             Section { Picker("Capture", selection: $model.profile.scope.mode) { ForEach(CaptureMode.allCases, id: \.self) { Text($0.label).tag($0) } }.pickerStyle(.radioGroup) }
             if model.profile.scope.mode != .all {
                 Section(model.profile.scope.mode == .selected ? "These apps" : "Not these apps") {
-                    ForEach($model.profile.scope.apps) { $a in AppRow(rule: $a) { model.profile.scope.apps.removeAll { $0.id == a.id } } }
+                    ForEach(model.profile.scope.apps) { a in AppRow(rule: entry(a)) { model.profile.scope.apps.removeAll { $0.id == a.id } } }
                     HStack {
                         Button("Running Apps and Processes…") { picks = true }
                         Button("From the Applications Folder…") {
@@ -119,6 +119,11 @@ struct ScopeView: View {
                 Text("A running app keeps its old connections. Restart it from the list to capture everything.").font(.callout).foregroundStyle(.secondary)
             }
         }.sheet(isPresented: $picks) { ProcessPicker() }
+    }
+    /// By its ID, not its place: a field in it hands over what was typed when it goes away, and the row may be off the list by then.
+    private func entry(_ a: AppRule) -> Binding<AppRule> {
+        Binding(get: { model.profile.scope.apps.first { $0.id == a.id } ?? a },
+                set: { new in if let i = model.profile.scope.apps.firstIndex(where: { $0.id == a.id }) { model.profile.scope.apps[i] = new } })
     }
 }
 
@@ -314,7 +319,7 @@ struct DevicesView: View {
                         Button { model.profile.ingress.reversePorts.removeAll { $0.id == r.id } } label: { Image(systemName: "minus.circle") }.buttonStyle(.borderless)
                     }.textFieldStyle(.roundedBorder)
                 }
-                Button("Add a Port") { model.profile.ingress.reversePorts.append(ReversePort(localPort: 9000 + model.profile.ingress.reversePorts.count, host: "example.com", port: 443)) }
+                Button("Add a Port") { model.profile.ingress.reversePorts.append(ReversePort(localPort: model.profile.ingress.freeReversePort, host: "example.com", port: 443)) }
             }
             if let output { Section("Result") { Text(output).font(.system(.callout, design: .monospaced)).textSelection(.enabled) } }
         }

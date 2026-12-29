@@ -25,7 +25,7 @@ Dependencies point down only. `InspectorCore` imports no networking, `InspectorE
 ## Path of a connection
 
 ```
-Ingress            ConnectionRequest          Session                 Interceptors        Observer
+Ingress            ConnectionHandler          Session                 Interceptors        Observer
  transparent (NE) ┐                    ┌ TLS both legs ─ HTTP/1.1 ┐
  HTTP proxy       ├─ source, host,  ─► │                 HTTP/2   ├─► rules ─► pauses ─► SessionStore
  SOCKS5           │  port, bytes       │                 SMTP     │   (hold, change,      + analyzers
@@ -33,7 +33,7 @@ Ingress            ConnectionRequest          Session                 Intercepto
  VPN, WireGuard   ┘                    └ tunnel (not selected, refused, unknown)
 ```
 
-- **Ingress** turns every way in into one `ConnectionRequest`. The extension uses the HTTP proxy
+- **Ingress** ends every way in with one call, `ConnectionHandler.handle`. The extension uses the HTTP proxy
   ingress (`CONNECT` plus a secret token and the source process), so there is one way in to maintain.
 - **CaptureScope** decides inspect or tunnel, from the source, host and port.
 - **Upstream first**: the origin's certificate is verified before the app sees ours. Both legs speak the
@@ -45,7 +45,7 @@ Ingress            ConnectionRequest          Session                 Intercepto
 - **HTTP/1.1 and HTTP/2** meet in `HTTPExchangeRelay`: one implementation of capture, rules and pauses.
 - **Mail** messages go through the same `InterceptorChain` as HTTP, as an exchange whose request body is
   the MIME message.
-- `MailLog` turns a mail connection into its transcript. Secrets are taken out there, before anything is stored.
+- `MailLog` turns a mail connection into its transcript, logins included; messages in it are only named by their size, as they are exchanges of their own.
 
 ## Extension points
 
@@ -130,8 +130,8 @@ MCP client ─ stdin/stdout ─ `inspector mcp --headless` ───────
 - `inspector mcp` answers the protocol itself and passes only calls on, so a client that lists the tools at its start does not open the app. The first call does.
 - The socket file is mode 0600 and both sides check that the other runs as the same user. One JSON object in, one out, one call per connection.
 - `AgentPolicy` is checked in the app at every call. There is no tool to change it. It guides agents; it is no wall against programs of the same user, who can read the files of the app anyway.
-- Everything an agent sees of an exchange goes through `Render`, which hides secrets before it cuts, encodes or searches. Arguments that contain the mark for a hidden secret are refused, so a secret is never overwritten by it.
-- Traffic is written by strangers and may try to talk an agent into something. So agents' rules read files only from `Agent Files`, exports never overwrite, and hidden secrets of a repeated request stay with its server.
+- Everything an agent sees of an exchange goes through `Render`, which only shortens. Nothing is hidden, from agents or in exports: seeing traffic decrypted is what the app is for.
+- Traffic is written by strangers and may try to talk an agent into something. So agents' rules read files only from `Agent Files`, and exports never overwrite.
 - Errors say what to do instead. Unknown arguments, settings and filter fields are errors: an agent does not notice a typing error that is ignored.
 - Filters are the text of the search bar; `FilterCoding` turns to a tree only for what the text cannot say. Nothing waits longer than 50 seconds: clients give up after 60.
 
@@ -139,8 +139,8 @@ MCP client ─ stdin/stdout ─ `inspector mcp --headless` ───────
 
 - The app sends `ExtensionSettings` (port, a token that is new for every run, scope). The extension keeps them in memory only.
 - `ExtensionSettings.route` decides before anything is read. Flows that are not to be inspected are given back to the system.
-- The extension holds one connection to `inspector.control` open. When it breaks, all new flows go direct; it tries again every two seconds.
-- A flow the engine does not accept is connected to its server directly.
+- The extension holds one connection to `inspector.control` open. When it breaks, all new flows go direct; it tries again every two seconds, as long as the app is there.
+- A flow the engine does not accept, or does not answer within five seconds, is connected to its server directly.
 - After a refusal `PinningTracker` lets the host pass untouched per app name, host and `ClientHello.fingerprint`. Programs that share a TLS library and its settings share the fingerprint, and so the decision. Only devices are tried again on a timer, because the engine cannot see when they get the certificate; trust on this Mac clears the list in `refreshTrust`.
 - UDP 443 of inspected apps is refused, so that they fall back from QUIC.
 - System services such as WebKit's networking process connect on behalf of an app. `ProcessLookup` finds that app.
@@ -149,11 +149,10 @@ MCP client ─ stdin/stdout ─ `inspector mcp --headless` ───────
 
 - Many clients check a certificate only after the handshake. Their first bytes, not the handshake, prove that it was accepted.
 - `zstd` is taken out of `Accept-Encoding`, and WebSocket compression out of the handshake: the system cannot decode them.
-- `Tunnel.swift` is what a device gets inside a VPN, whichever protocol carries its packets: `TunnelNetwork` answers ping and DNS, refuses UDP 443 (QUIC), passes other UDP on unread, and has its own TCP (retransmission, congestion window), so lost packets are really lost. IP packets in through `receive`, out through a closure. A new protocol needs only that.
+- `Tunnel.swift` is what a device gets inside a VPN, whichever protocol carries its packets: `TunnelNetwork` answers ping, forwards DNS (answers for SVCB and HTTPS records are empty, and for AAAA while this Mac has no IPv6), refuses UDP 443 (QUIC), passes other UDP on unchanged, and has its own TCP (retransmission, congestion window), so lost packets are really lost. IP packets in through `receive`, out through a closure. A new protocol needs only that.
 - `VPNServer` (IKEv2, RFC 7296; packets RFC 4303) serves any number of devices, each a session with a `TunnelNetwork` of its own, all on one event loop. It only answers, never starts an exchange except the farewell. `IKE.swift` holds the messages and the cryptography, bytes in and bytes out. It sends NAT hashes that never match, so clients put their packets into UDP: raw ESP would need administrator rights. Groups 19, 20, 31; AES-GCM, or AES-CBC with SHA-256.
 - The system proxy setting outlives a crash, so `SystemProxy.startGuard` runs `inspector guard-proxy <pid>` beside the program that set it. It waits for the end of that program and puts the setting back if the program did not. `system-proxy-owner` tells whose setting it is, a lock file keeps two changes apart.
 - `VPNDevices` keeps names and secrets in `vpn.json` next to the authority's key (0600). They are not in a profile, a session or an export, and the agents' tools do not show them. The random token in a device's link is what protects its page.
 - `WireGuardServer`: one device, for systems whose own client cannot connect.
-  DNS is forwarded; answers for AAAA, SVCB and HTTPS records are empty, so clients use IPv4 and TCP.
 - `SystemProxy` writes the old setting to a file before it changes anything, and removes the file only when the setting is back.
 - `Engine.start`, `apply` and `stop` run one after another, whoever calls them.

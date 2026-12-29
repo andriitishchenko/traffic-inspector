@@ -14,11 +14,17 @@ final class ShapingHandler: ChannelDuplexHandler {
     private let epoch: Date
     private var inboundAt = NIODeadline.now(), outboundAt = NIODeadline.now()
     private var held = 0, readWanted = false
+    /// The pieces that make up `held`.
+    private var pieces: [ByteBuffer] = []
     private var resetTask: Scheduled<Void>?
     private static let window = 512 * 1024
     private static let piece = 16 * 1024
 
     init(_ conditions: NetworkConditions, epoch: Date) {
+        var conditions = conditions
+        // In nanoseconds a longer time would be more than there are numbers.
+        conditions.latencyMS = min(10_000_000, conditions.latencyMS)
+        conditions.jitterMS = min(10_000_000, conditions.jitterMS)
         c = conditions
         self.epoch = epoch
     }
@@ -27,6 +33,7 @@ final class ShapingHandler: ChannelDuplexHandler {
         if Double.random(in: 0..<100) < c.resetPercent {
             let box = NIOLoopBound(context, eventLoop: context.eventLoop)
             resetTask = context.eventLoop.scheduleTask(in: .milliseconds(.random(in: 50...5000))) {
+                self.pieces = []
                 box.value.fireErrorCaught(EngineError("connection reset (simulated)"))
                 box.value.close(promise: nil)
             }
@@ -36,7 +43,22 @@ final class ShapingHandler: ChannelDuplexHandler {
 
     func channelInactive(context: ChannelHandlerContext) {
         resetTask?.cancel()
+        deliverAll(context)
         context.fireChannelInactive()
+    }
+
+    func errorCaught(context: ChannelHandlerContext, error: Error) {
+        deliverAll(context)
+        context.fireErrorCaught(error)
+    }
+
+    /// The connection is over, and nothing can be delivered after its end: what had arrived comes at once instead of never.
+    private func deliverAll(_ context: ChannelHandlerContext) {
+        guard !pieces.isEmpty else { return }
+        let all = pieces
+        (pieces, held) = ([], 0)
+        for p in all { context.fireChannelRead(wrapInboundOut(p)) }
+        context.fireChannelReadComplete()
     }
 
     /// When a piece of `bytes` gets through, after everything before it.
@@ -48,9 +70,9 @@ final class ShapingHandler: ChannelDuplexHandler {
             + .nanoseconds(transmit)
         if Double.random(in: 0..<100) < c.lossPercent { at = at + .milliseconds(.random(in: 200...1000)) }
         if c.outageEvery > 0, c.outageSeconds > 0 {
-            let period = Double(c.outageEvery + c.outageSeconds)
+            let period = Double(c.outageEvery) + Double(c.outageSeconds)
             let phase = Date().timeIntervalSince(epoch).truncatingRemainder(dividingBy: period)
-            if phase > Double(c.outageEvery) { at = max(at, now + .milliseconds(Int64((period - phase) * 1000))) }
+            if phase > Double(c.outageEvery) { at = max(at, now + .milliseconds(Int64(min(period - phase, 1e9) * 1000))) }
         }
         last = at
         return at
@@ -61,8 +83,11 @@ final class ShapingHandler: ChannelDuplexHandler {
         let box = NIOLoopBound(context, eventLoop: context.eventLoop)
         while let part = buffer.readSlice(length: min(Self.piece, buffer.readableBytes)), part.readableBytes > 0 {
             held += part.readableBytes
+            pieces.append(part)
             let at = arrival(part.readableBytes, kbps: c.downKbps, after: &inboundAt)
             context.eventLoop.scheduleTask(deadline: at) {
+                guard !self.pieces.isEmpty else { return }
+                self.pieces.removeFirst()
                 self.held -= part.readableBytes
                 box.value.fireChannelRead(self.wrapInboundOut(part))
                 box.value.fireChannelReadComplete()

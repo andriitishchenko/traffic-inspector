@@ -65,6 +65,8 @@ final class TransparentProxyProvider: NETransparentProxyProvider, NEAppProxyUDPF
         lifeline?.cancel()
         lifeline = nil
         guard let current = state.withLock({ $0.engineAlive = false; return $0.settings }) else { return }
+        // The app has crashed: whoever takes its port now must get neither the token nor the traffic. Started again, it sends new settings.
+        if kill(current.ownPID, 0) == -1, errno == ESRCH { return }
         let c = EngineConnection.make(port: current.port)
         lifeline = c
         @Sendable func lost() {
@@ -97,7 +99,9 @@ final class TransparentProxyProvider: NETransparentProxyProvider, NEAppProxyUDPF
         let source = Self.source(flow.metaData)
         let ip = Self.text(address), host = flow.remoteHostname ?? ip
         guard settings.route(source: source, host: host, port: Int(port.rawValue)) == .engine else { return false }
-        TCPFlowRelay(tcp, remote: tcp.remoteFlowEndpoint, host: host, address: ip, port: Int(port.rawValue), source: source, settings: settings).start()
+        TCPFlowRelay(tcp, remote: tcp.remoteFlowEndpoint, host: host, address: FlowHeaders.reachable("\(address)"), port: Int(port.rawValue), source: source, settings: settings) { [self] in
+            queue.async { if self.active != nil { self.connectLifeline() } }
+        }.start()
         return true
     }
 
@@ -149,7 +153,12 @@ enum EngineConnection {
     }
 
     /// Sends the request and reads the answer's head; gives what came after it, or nil when it was not a yes.
-    static func handshake(_ c: NWConnection, _ request: Data, _ done: @escaping @Sendable (Data?) -> Void) {
+    /// `silent` is called first when there was no answer: a program that hangs still takes connections, and nobody may wait for it.
+    static func handshake(_ c: NWConnection, _ request: Data, silent: @escaping @Sendable () -> Void = {}, _ answer: @escaping @Sendable (Data?) -> Void) {
+        let answered = Guarded(false)
+        @Sendable func first() -> Bool { answered.withLock { a in defer { a = true }; return !a } }
+        @Sendable func done(_ rest: Data?) { if first() { answer(rest) } }
+        c.queue?.asyncAfter(deadline: .now() + 5) { if first() { silent(); answer(nil) } }
         c.send(content: request, completion: .contentProcessed { error in if error != nil { done(nil) } else { read(Data()) } })
         @Sendable func read(_ got: Data) {
             c.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, end, error in
@@ -168,11 +177,15 @@ final class TCPFlowRelay: @unchecked Sendable {
     private let queue = DispatchQueue(label: "traffic-inspector.flow")
     private let remote: Network.NWEndpoint
     private let request: Data
+    private let silent: @Sendable () -> Void
     private var connection: NWConnection
     private var toEngine = true, started = false, ended = false, sent = false, received = false
     private var keepAlive: TCPFlowRelay?
 
-    init(_ flow: NEAppProxyTCPFlow, remote: Network.NWEndpoint, host: String, address: String, port: Int, source: TrafficSource, settings: ExtensionSettings) {
+    /// `silent`: the engine takes connections but does not answer.
+    init(_ flow: NEAppProxyTCPFlow, remote: Network.NWEndpoint, host: String, address: String, port: Int, source: TrafficSource, settings: ExtensionSettings,
+         silent: @escaping @Sendable () -> Void) {
+        self.silent = silent
         self.flow = flow
         self.remote = remote
         let target = host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
@@ -193,7 +206,12 @@ final class TCPFlowRelay: @unchecked Sendable {
             case .ready:
                 guard !started else { return }
                 if toEngine {
-                    EngineConnection.handshake(connection, request) { [self] rest in if let rest { open(rest) } else { goDirect() } }
+                    let c = connection
+                    EngineConnection.handshake(c, request, silent: silent) { [self] rest in
+                        // Given up on meanwhile: the direct connection is on its way, and this must not end it.
+                        guard connection === c else { return }
+                        if let rest { open(rest) } else { goDirect() }
+                    }
                 } else { open(Data()) }
             case .waiting, .failed: started ? end(NEAppProxyFlowError(.aborted)) : goDirect()
             default: break
@@ -245,11 +263,12 @@ final class TCPFlowRelay: @unchecked Sendable {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 128 * 1024) { [self] data, _, last, error in
             guard !ended else { return }
             @Sendable func next() {
-                if last {
+                // A broken connection is also the last: the app must not take what it got for everything.
+                if let error { end(error) } else if last {
                     received = true
                     flow.closeWriteWithError(nil)
                     finish()
-                } else if let error { end(error) } else { fromServer() }
+                } else { fromServer() }
             }
             guard let data, !data.isEmpty else { return next() }
             flow.write(data) { [self] error in queue.async { [self] in if let error { end(error) } else { next() } } }

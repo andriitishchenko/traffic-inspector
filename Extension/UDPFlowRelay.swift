@@ -11,7 +11,7 @@ final class UDPFlowRelay: @unchecked Sendable {
     private let socket4: Int32, socket6: Int32
     private var sources: [DispatchSourceRead] = []
     private let engine: NWConnection, request: Data
-    private var engineReady = false, waiting: [Data] = [], pending = 0
+    private var engineReady = false, waiting: [Data] = [], pending = 0, unread = 0
     private var ended = false
     private var keepAlive: UDPFlowRelay?
     private static let mostPending = 1 << 20
@@ -29,6 +29,9 @@ final class UDPFlowRelay: @unchecked Sendable {
             // The app may also call the whole network from this socket; without this the system refuses it.
             var on: Int32 = 1
             setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, socklen_t(MemoryLayout<Int32>.size))
+            // The app may have allowed itself the largest datagrams; the system's default is 9216 bytes.
+            var room: Int32 = 65535
+            setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &room, socklen_t(MemoryLayout<Int32>.size))
             return fd
         }
         let (four, six) = (open(AF_INET), open(AF_INET6))
@@ -106,9 +109,17 @@ final class UDPFlowRelay: @unchecked Sendable {
                 p.withMemoryRebound(to: sockaddr.self, capacity: 1) { getnameinfo($0, size, &host, socklen_t(host.count), &service, socklen_t(service.count), NI_NUMERICHOST | NI_NUMERICSERV) }
             }
             func text(_ c: [CChar]) -> String { String(decoding: c.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) }
+            // An app that does not read loses datagrams, as with a socket of its own; kept here, they would fill the memory.
+            guard unread + n <= Self.mostPending else { continue }
             guard known == 0, let port = Network.NWEndpoint.Port(text(service)) else { continue }
             let data = Data(buffer[0..<n]), address = text(host)
-            flow.writeDatagrams([(data, .hostPort(host: Network.NWEndpoint.Host(address), port: port))]) { [self] error in if let error { queue.async { self.end(error) } } }
+            unread += n
+            flow.writeDatagrams([(data, .hostPort(host: Network.NWEndpoint.Host(address), port: port))]) { [self] error in
+                queue.async { [self] in
+                    unread -= n
+                    if let error { end(error) }
+                }
+            }
             copy(DatagramCopy(fromApp: false, address: Self.plain(address), port: Int(port.rawValue), data: data))
         }
     }

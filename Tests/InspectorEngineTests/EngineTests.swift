@@ -29,6 +29,7 @@ final class EngineTests: XCTestCase, @unchecked Sendable {
             "mail.test:465": ("127.0.0.1", servers.ports["smtps"]!), "mail.test:587": ("127.0.0.1", servers.ports["smtp"]!),
             "talk.test:7001": ("127.0.0.1", servers.ports["talk"]!), "pg.test:5432": ("127.0.0.1", servers.ports["postgres"]!), "mail.test:2600": ("127.0.0.1", servers.ports["smtp"]!),
             "mail.test:993": ("127.0.0.1", servers.ports["imaps"]!), "mail.test:995": ("127.0.0.1", servers.ports["pop3s"]!),
+            "mail.test:25": ("127.0.0.1", servers.ports["smtps"]!), "ftp.test:21": ("127.0.0.1", servers.ports["ftp"]!),
         ]
         try await start { _ in }
     }
@@ -238,6 +239,26 @@ final class EngineTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(all.map(\.interception), [.decrypted, .decrypted])
     }
 
+    func testMailWithTLSFromTheStartOnAPlainPort() async throws {
+        let r = try await client("smtps-587")
+        XCTAssertNotNil(r["refused"], "\(r)")
+        let all = try await recorded(2)
+        XCTAssertEqual(all.map(\.method), [Exchange.sessionMethod, "SEND"])
+        XCTAssertEqual(all.map(\.interception), [.decrypted, .decrypted])
+    }
+
+    func testFTPFilesThatLookLikeOtherProtocols() async throws {
+        for kind in ["ftp", "ftps"] { try await files(kind) }
+    }
+    private func files(_ kind: String) async throws {
+        let r = try await client(kind), before = kind == "ftp" ? 0 : 21
+        for (name, same) in r where name != "seconds" { XCTAssertEqual(same as? Bool, true, name) }
+        XCTAssertLessThan(r["seconds"] as? Double ?? 99, 8, "nobody waits to see who speaks first")
+        let all = try await recorded(before + 21).dropFirst(before), files = all.filter { $0.scheme == "ftp-data" }
+        XCTAssertEqual(files.map(\.method), Array(repeating: ["STOR", "RETR"], count: 10).flatMap { $0 })
+        XCTAssertEqual(all.count, 21, "no refusals")
+    }
+
     func testSOCKS() async throws {
         let r = try await client("socks")
         XCTAssertTrue((r["status"] as? String ?? "").contains("200"), "\(r)")
@@ -281,6 +302,31 @@ final class EngineTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(second.out, "200")
         let all = try await recorded(2)
         XCTAssertEqual(all[1].interception, .tunneled)
+    }
+
+    /// Opened ahead of need: two at once that are closed soon, and one that is closed after a while.
+    func testUnusedConnectionsAreNoRefusal() async throws {
+        let code = """
+        import socket, ssl, sys, time
+        def open():
+            s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=10)
+            s.sendall(b'CONNECT web.test:443 HTTP/1.1\\r\\n\\r\\n'); s.recv(1000)
+            c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); c.check_hostname = False; c.verify_mode = ssl.CERT_NONE
+            return c.wrap_socket(s, server_hostname='web.test')
+        a = [open(), open()]
+        for s in a: s.close()
+        time.sleep(.3)
+        s = open(); time.sleep(2.5); s.close()
+        """
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        p.arguments = ["-c", code, String(engine.port)]
+        try p.run()
+        let all = try await recorded(3)
+        XCTAssertEqual(all.filter { $0.interception == .refusedByApp }.count, 2)
+        XCTAssertEqual(all.filter { $0.note == "The app closed the connection without using it" }.count, 1)
+        XCTAssertFalse(engine.pinning.all.isEmpty)
+        XCTAssertFalse(engine.pinning.all.contains(where: \.bypassed))
     }
 
     func testAnotherProgramIsStillReadAfterARefusal() async throws {
@@ -514,27 +560,24 @@ final class EngineTests: XCTestCase, @unchecked Sendable {
         let all = try await recorded(9)
         XCTAssertEqual(Set(all.map(\.proto)), [.smtp, .imap, .pop3])
         XCTAssertEqual(Set(all.map(\.method)), ["SEND", "FETCH", "APPEND", "RETR", Exchange.sessionMethod])
-        // The connection itself: every command and answer, without secrets and without the messages.
+        // The connection itself: every command and answer, logins too, but without the messages.
         let sessions = all.filter { $0.method == Exchange.sessionMethod }.map { ($0, messages($0).joined(separator: "\n")) }
         XCTAssertEqual(sessions.count, 4)
         for (e, text) in sessions {
             XCTAssertEqual(e.interception, .decrypted, text)
             XCTAssertNil(e.error)
-            for secret in ["password", "AG1l", "cGFzc3dvcmQ", "The plan", "hello"] { XCTAssertFalse(text.contains(secret), text) }
+            for part in ["The plan", "hello"] { XCTAssertFalse(text.contains(part), text) }
         }
         XCTAssertTrue(sessions[1].1.contains("> STARTTLS\n< 220 go\n> ehlo"), sessions[1].1)
-        XCTAssertTrue(sessions[1].1.contains("> AUTH PLAIN ‹hidden›\n< 235 ok\n> mail FROM:<me@example.com>"), sessions[1].1)
+        XCTAssertTrue(sessions[1].1.contains(#/> AUTH PLAIN [A-Za-z0-9+\/=]{8,}\n< 235 ok\n> mail FROM:<me@example.com>/#), sessions[1].1)
         XCTAssertTrue(sessions[1].1.contains("‹message, "), sessions[1].1)
-        XCTAssertTrue(sessions[2].1.contains("LOGIN ‹hidden›\n< "), sessions[2].1)
+        XCTAssertTrue(sessions[2].1.contains(#/LOGIN .*password.*\n< /#), sessions[2].1)
         XCTAssertTrue(sessions[2].1.contains("(BODY[])\n< * 1 FETCH"), sessions[2].1)
-        XCTAssertTrue(sessions[3].1.contains("> PASS ‹hidden›\n< +OK\n> RETR 1\n< +OK"), sessions[3].1)
-        let passwords = try FileManager.default.contentsOfDirectory(at: store.url.deletingLastPathComponent(), includingPropertiesForKeys: nil)
-            .compactMap { try? Data(contentsOf: $0) }.filter { $0.range(of: Data("password".utf8)) != nil }
-        XCTAssertTrue(passwords.isEmpty, "the password reached the disk")
+        XCTAssertTrue(sessions[3].1.contains("> PASS password\n< +OK\n> RETR 1\n< +OK"), sessions[3].1)
     }
 
     /// Byte by byte and all at once must give the same, whatever the client sends ahead.
-    func testMailLogLeavesSecretsOut() {
+    func testMailLogShowsLoginsButNotMessages() {
         func log(_ kind: MailSession.Kind, _ parts: [(Bool, String)], whole: Bool) -> String {
             var out = ""
             let log = MailLog(kind) { out += ($0 ? "" : "< ") + String(decoding: $1, as: UTF8.self) }
@@ -544,16 +587,20 @@ final class EngineTests: XCTestCase, @unchecked Sendable {
         for whole in [true, false] {
             let imap = log(.imap, [(false, "* OK hi\r\n"), (true, "a LOGIN {2}\r\n"), (false, "+ go\r\n"), (true, "me {6}\r\n"), (false, "+ go\r\n"), (true, "secret\r\n"),
                                    (false, "a OK in\r\n"), (true, "b AUTHENTICATE XOAUTH2 secret\r\n"), (false, "+ err\r\n"), (true, "secret\r\n"), (false, "b NO\r\n"), (true, "c NOOP\r\n")], whole: whole)
-            XCTAssertFalse(imap.contains("secret"), imap)
-            XCTAssertTrue(imap.contains("b AUTHENTICATE XOAUTH2 ‹hidden›\r\n"), imap)
+            XCTAssertTrue(imap.contains("a LOGIN {2}\r\n< + go\r\nme {6}\r\n< + go\r\nsecret\r\n"), imap)
+            XCTAssertTrue(imap.contains("b AUTHENTICATE XOAUTH2 secret\r\n< + err\r\nsecret\r\n"), imap)
+            let append = log(.imap, [(true, "a APPEND {5}\r\nDraft {7}\r\nprivate\r\n")], whole: whole)
+            XCTAssertEqual(append, "a APPEND {5} ‹5 bytes›\r\n {7} ‹7 bytes›\r\n\r\n")
             XCTAssertTrue(imap.hasSuffix("< b NO\r\nc NOOP\r\n"), imap)
             let smtp = log(.smtp, [(false, "220 x\r\n"), (true, "AUTH LOGIN\r\n"), (false, "334 VXNlcm5hbWU6\r\n"), (true, "secret\r\n"), (false, "334 UGFzc3dvcmQ6\r\n"), (true, "secret\r\n"), (false, "235 ok\r\n"),
-                                   (true, "MAIL FROM:<a>\r\nRCPT TO:<b>\r\nDATA\r\n"), (false, "250 ok\r\n550 no\r\n354 go\r\n"), (true, "AUTH secret\r\n..\r\n.\r\nQUIT\r\n")], whole: whole)
-            XCTAssertFalse(smtp.contains("secret"), smtp)
-            XCTAssertTrue(smtp.hasSuffix("‹message, 17 bytes›\r\n.\r\nQUIT\r\n"), smtp)
-            let pop = log(.pop3, [(false, "+OK hi\r\n"), (true, "USER me\r\n"), (false, "+OK\r\n"), (true, "PASS secret\r\n"), (false, "+OK\r\n"), (true, "RETR 1\r\nQUIT\r\n"), (false, "+OK\r\nsecret\r\n.\r\n+OK bye\r\n")], whole: whole)
-            XCTAssertFalse(pop.contains("secret"), pop)
-            XCTAssertTrue(pop.contains("‹message, 8 bytes›"), pop)
+                                   (true, "MAIL FROM:<a>\r\nRCPT TO:<b>\r\nDATA\r\n"), (false, "250 ok\r\n550 no\r\n354 go\r\n"), (true, "AUTH private\r\n..\r\n.\r\nQUIT\r\n")], whole: whole)
+            XCTAssertTrue(smtp.contains("334 VXNlcm5hbWU6\r\nsecret\r\n"), smtp)
+            XCTAssertFalse(smtp.contains("private"), smtp)
+            XCTAssertTrue(smtp.hasSuffix("‹message, 18 bytes›\r\n.\r\nQUIT\r\n"), smtp)
+            let pop = log(.pop3, [(false, "+OK hi\r\n"), (true, "USER me\r\n"), (false, "+OK\r\n"), (true, "PASS secret\r\n"), (false, "+OK\r\n"), (true, "RETR 1\r\nQUIT\r\n"), (false, "+OK\r\nprivate\r\n.\r\n+OK bye\r\n")], whole: whole)
+            XCTAssertTrue(pop.contains("PASS secret\r\n"), pop)
+            XCTAssertFalse(pop.contains("private"), pop)
+            XCTAssertTrue(pop.contains("‹message, 9 bytes›"), pop)
             XCTAssertTrue(pop.hasSuffix("+OK bye\r\n"), pop)
         }
     }
@@ -641,6 +688,7 @@ final class EngineTests: XCTestCase, @unchecked Sendable {
 
     private func throughWireGuard(loss: Int) async throws {
         try await start {
+            $0.ingress.allowDevices = true
             $0.ingress.wireGuardEnabled = true
             $0.ingress.wireGuardPort = 0
             $0.conditions.enabled = loss > 0
@@ -666,7 +714,7 @@ final class EngineTests: XCTestCase, @unchecked Sendable {
     func testWireGuardLosingPackets() async throws { try await throughWireGuard(loss: 10) }
 
     func testWireGuardKeepsTheOldSessionUntilTheNewOneIsUsed() async throws {
-        try await start { $0.ingress.wireGuardEnabled = true; $0.ingress.wireGuardPort = 0 }
+        try await start { $0.ingress.allowDevices = true; $0.ingress.wireGuardEnabled = true; $0.ingress.wireGuardPort = 0 }
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try XCTUnwrap(engine.wireGuardConfiguration(address: "127.0.0.1")).write(to: file, atomically: true, encoding: .utf8)
         defer { try? FileManager.default.removeItem(at: file) }
@@ -709,7 +757,7 @@ final class EngineTests: XCTestCase, @unchecked Sendable {
     private func startVPN() async throws {
         engine.vpnPorts = (0, 0)
         for d in engine.vpnDevices.all { try engine.vpnDevices.remove(d.id) }
-        try await start { $0.ingress.vpnEnabled = true }
+        try await start { $0.ingress.allowDevices = true; $0.ingress.vpnEnabled = true }
         engine.upstream.addresses["web.test:80"] = ("127.0.0.1", Self.servers!.ports["http"]!)
         try XCTUnwrap(engine.vpn).reachesIPv6 = { false }
         try XCTUnwrap(engine.vpn).resolver = try SocketAddress(ipAddress: "127.0.0.1", port: Self.servers!.ports["dns"]!)
@@ -737,7 +785,7 @@ final class EngineTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(out["six"] as? Int, 17)
         }
         XCTAssertNotEqual(a["address"] as? [Int], b["address"] as? [Int])
-        for key in ["rekeyed", "rekeyed-ike", "alive", "repeated"] { XCTAssertEqual(a[key] as? Bool, true, key) }
+        for key in ["rekeyed", "rekeyed-ike", "alive", "repeated", "moved"] { XCTAssertEqual(a[key] as? Bool, true, key) }
         XCTAssertNil(a["replayed"])
         XCTAssertEqual(b["left"] as? Bool, true)
         let all = try await recorded(4)
@@ -790,11 +838,32 @@ final class EngineTests: XCTestCase, @unchecked Sendable {
         for d in list.all { try list.remove(d.id) }
     }
 
+    /// The app and the command-line tool, both started before the other one changed the list.
+    func testTwoProgramsKeepOneListOfVPNDevices() throws {
+        let app = engine.vpnDevices
+        for d in app.all { try app.remove(d.id) }
+        let lost = try app.add(name: "Lost phone"), tool = VPNDevices()
+        try app.remove(lost.id)
+        let phone = try app.add(name: "Phone"), vm = try tool.add(name: "VM")
+        XCTAssertEqual(VPNDevices().all, [phone, vm], "one is forgotten, or a removed one is let in again")
+        XCTAssertNotEqual(phone.address, vm.address)
+        XCTAssertThrowsError(try app.add(name: "VM"))
+        for d in VPNDevices().all { try app.remove(d.id) }
+    }
+
+    func testNoVPNWhileNoDevicesAreAccepted() async throws {
+        try await startVPN()
+        engine.vpnPorts = (0, 0)
+        try await start { $0.ingress.vpnEnabled = true; $0.ingress.wireGuardEnabled = true; $0.ingress.wireGuardPort = 0 }
+        XCTAssertNil(engine.vpn)
+        XCTAssertNil(engine.wireGuard)
+    }
+
     func testVPNSaysWhichPortIsTaken() async throws {
         let other = try await DatagramBootstrap(group: MultiThreadedEventLoopGroup.singleton).bind(host: "0.0.0.0", port: 0).get()
         let port = try XCTUnwrap(other.localAddress?.port)
         engine.vpnPorts = (0, port)
-        do { try await start { $0.ingress.vpnEnabled = true }; XCTFail("started") } catch { XCTAssertTrue("\(error.localizedDescription)".contains("UDP port \(port)"), "\(error)") }
+        do { try await start { $0.ingress.allowDevices = true; $0.ingress.vpnEnabled = true }; XCTFail("started") } catch { XCTAssertTrue("\(error.localizedDescription)".contains("UDP port \(port)"), "\(error)") }
         try await other.close()
     }
 

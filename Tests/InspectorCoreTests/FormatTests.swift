@@ -38,7 +38,6 @@ final class FormatTests: XCTestCase {
         XCTAssertEqual(steps.map { $0.api?.chain }, Array(repeating: "Sign-in shop", count: 4))
         XCTAssertEqual(steps[1].api?.operation, "callback")
         XCTAssertNil(call("GET", "/callback?code=abc&state=unknown", type: nil).api)
-        XCTAssertEqual(Redactor.exchange(steps[0]).api?.chain, "Sign-in shop")
         // Sessions from before have no chain.
         XCTAssertNil(try JSONDecoder().decode(APICall.self, from: Data(#"{"format":"OAuth"}"#.utf8)).chain)
     }
@@ -108,6 +107,12 @@ final class FormatTests: XCTestCase {
         XCTAssertEqual(NoiseKind.of(e), .dns)
     }
 
+    func testAnAnswerWithoutTheQuestion() {
+        let d = Data([0x12, 0x34, 0x81, 0x81, 0, 0, 0, 0, 0, 0, 0, 0])
+        XCTAssertEqual(DNSPacket(d)?.text, "The question was malformed (FORMERR)")
+        XCTAssertNil(DNSPacket(Data([0x12, 0x34, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])), "nothing is asked")
+    }
+
     // MARK: Messages
 
     private func mqtt(_ first: UInt8, _ body: Data) -> Data { Data([first, UInt8(body.count)]) + body }
@@ -125,12 +130,28 @@ final class FormatTests: XCTestCase {
         let m = Conversation.read(frames, of: e)
         XCTAssertEqual(m.map(\.kind), ["CONNACK", "CONNECT", "PUBLISH"])
         XCTAssertEqual(m[0].summary, "refused, code 5")
-        XCTAssertFalse(m[1].summary.contains("hunter2"))
-        XCTAssertFalse(String(decoding: Redactor.body(Data(m[1].fields!.utf8), contentType: nil), as: UTF8.self).contains("hunter2"))
+        XCTAssertTrue(m[1].fields!.contains("hunter2"))
         XCTAssertEqual(m[2].summary, "home/door  open")
         XCTAssertEqual(m[2].data, Data("open".utf8))
         // Not MQTT after all: as it came.
         XCTAssertEqual(Conversation.read([Frame(id: 1, fromClient: true, kind: "binary", data: Data([0, 1, 2]))], of: e).map(\.kind), ["binary"])
+    }
+
+    func testManyMQTTPacketsInOneMessageAreQuick() {
+        var e = call()
+        e.proto = .stream; e.scheme = "mqtt"
+        let start = Date(), pings = Data((0..<800_000).flatMap { _ in [UInt8(0xC0), 0] })
+        let m = Conversation.read([Frame(id: 1, fromClient: true, kind: "binary", data: pings + [0x30]), Frame(id: 2, fromClient: true, kind: "binary", data: Data([3, 0, 1, 0x61]))], of: e)
+        XCTAssertEqual(m.count, 800_001)
+        XCTAssertEqual(m.last?.kind, "PUBLISH")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 8)
+    }
+
+    /// Mosquitto sets the highest bit of the version when it connects as a bridge.
+    func testABridgeOfMQTT() {
+        let connect = mqtt(0x10, string("MQTT") + Data([0x84, 0xC2, 0, 60]) + string("phone") + string("ann") + string("hunter2"))
+        var e = call(); e.proto = .stream; e.scheme = "mqtt"
+        XCTAssertEqual(Conversation.read([Frame(id: 1, fromClient: true, kind: "binary", data: connect)], of: e).first?.summary, "client phone, user ann")
     }
 
     func testAnswersOverAWebSocketNameTheirRequest() {
@@ -140,6 +161,26 @@ final class FormatTests: XCTestCase {
                                    Frame(id: 2, fromClient: false, kind: "text", data: Data(#"{"jsonrpc":"2.0","id":4,"result":3}"#.utf8))], of: e)
         XCTAssertTrue(m[0].summary.hasPrefix("[sum]"))
         XCTAssertTrue(m[1].summary.hasPrefix("[answer to sum]"))
+    }
+
+    func testAnAnswerWithAnEmptyErrorIsNoError() {
+        var e = call()
+        e.proto = .websocket
+        let m = Conversation.read([Frame(id: 1, fromClient: true, kind: "text", data: Data(#"{"jsonrpc":"2.0","id":4,"method":"sum"}"#.utf8)),
+                                   Frame(id: 2, fromClient: false, kind: "text", data: Data(#"{"jsonrpc":"2.0","id":4,"result":3,"error":null}"#.utf8))], of: e)
+        XCTAssertTrue(m[1].summary.hasPrefix("[answer to sum]"), m[1].summary)
+    }
+
+    func testAnEventStreamWithAByteOrderMarkOrAnAccentFirst() {
+        XCTAssertEqual(EventStream.parse(Data("\u{FEFF}data: x\n\n".utf8)).map(\.data), ["x"])
+        XCTAssertEqual(EventStream.parse(Data("data:\u{301}x\n\ndata: \u{301}y\n\ndata\n\n".utf8)).map(\.data), ["\u{301}x", "\u{301}y", ""])
+    }
+
+    func testErrorsAreShownAsTheServerWroteThem() {
+        XCTAssertEqual(call("POST", "/s.C/Add", type: "application/grpc") { $0.response.trailers = [Header("grpc-status", "13"), Header("grpc-message", "disk is 95% full")] }.api?.error, "13 disk is 95% full")
+        func member(_ name: String, _ value: String) -> String { "<member><name>\(name)</name><value>\(value)</value></member>" }
+        let fault = "<methodResponse><fault><value><struct>\(member("faultCode", "<int>4</int>"))\(member("faultString", "Too many"))</struct></value></fault></methodResponse>"
+        XCTAssertEqual(call(type: "text/xml", body: "<methodCall><methodName>a</methodName></methodCall>", answer: fault, answerType: "text/xml").api?.error, "4: Too many")
     }
 
     func testEventStream() {
@@ -177,6 +218,15 @@ final class FormatTests: XCTestCase {
         for n in 0..<60 { _ = XML.layout(Data("<?xml version='1.0'?><a b='1'><!-- x --><![CDATA[y]]></a>".utf8.prefix(n))) }
     }
 
+    func testDeepJSONIsNotReadInAnyEncoding() {
+        // In UTF-16 one byte of ∢ (U+2222) looks like a quote.
+        for (text, isRead) in [(String(repeating: "[", count: 90) + #""∢""# + String(repeating: "]", count: 90), true), (#"["∢","# + String(repeating: "[", count: 100_000), false),
+                               (#"["[[[\"","# + String(repeating: "[", count: 90) + String(repeating: "]", count: 91), true)] {
+            for data in [Data(text.utf8), text.data(using: .utf16)!, text.data(using: .utf16LittleEndian)!] { XCTAssertEqual(JSONValue.objects(data) != nil, isRead) }
+        }
+        XCTAssertNil(JSONValue.objects(Data()))
+    }
+
     /// Each of these took from many seconds to days.
     func testLargeHostileInputIsQuick() {
         let start = Date()
@@ -202,20 +252,12 @@ final class FormatTests: XCTestCase {
         XCTAssertEqual(e.api?.chain, "Sign-in shop")
     }
 
-    func testConsoleSecretsAreHiddenWhole() {
-        for s in ["password=\"a b c\" x", "wifi_password='a b c' x", "password: a,b;c x", "psk = a x", "passphrase=\"a b c\" x"] {
-            let out = String(decoding: Redactor.console(Data(s.utf8)), as: UTF8.self)
-            XCTAssertTrue(out.hasSuffix("\(Redactor.mark) x"), out)
-        }
-        XCTAssertEqual(Redactor.console(Data("boot: ok, 3 sensors".utf8)), Data("boot: ok, 3 sensors".utf8))
-    }
-
     func testDamagedMQTTKeepsWhatWasRead() {
         let connect = mqtt(0x10, string("MQTT") + Data([4, 0xC2, 0, 60]) + string("phone") + string("ann") + string("hunter2"))
         var e = call(); e.proto = .stream; e.scheme = "mqtt"
         let m = Conversation.read([Frame(id: 1, fromClient: true, kind: "binary", data: connect), Frame(id: 2, fromClient: false, kind: "binary", data: Data([0, 1])),
                                    Frame(id: 3, fromClient: false, kind: "binary", data: Data([2]))], of: e)
-        XCTAssertEqual(m.map(\.kind), ["CONNECT", "binary", "binary"], "the password stays taken apart, where it can be hidden")
+        XCTAssertEqual(m.map(\.kind), ["CONNECT", "binary", "binary"], "what was read stays taken apart")
         // In pieces of one byte.
         XCTAssertEqual(Conversation.read(connect.enumerated().map { Frame(id: $0, fromClient: true, kind: "binary", data: Data([$1])) }, of: e).map(\.kind), ["CONNECT"])
     }
@@ -292,51 +334,6 @@ final class FormatTests: XCTestCase {
         XCTAssertNoThrow(try JSONDecoder().decode(Exchange.self, from: JSONSerialization.data(withJSONObject: e)))
     }
 
-    // MARK: Passwords of other protocols
-
-    func testPasswordsOfOtherProtocolsAreHidden() {
-        func hidden(_ scheme: String, _ d: Data) -> String { String(decoding: WireSecrets.hide(d, scheme: scheme), as: UTF8.self) }
-        func hidden(_ scheme: String, _ s: String) -> String { hidden(scheme, Data(s.utf8)) }
-        XCTAssertEqual(hidden("ftp", "USER ann\r\npass s3 cret\r\nPASV\r\n"), "USER ann\r\npass *******\r\nPASV\r\n")
-        XCTAssertEqual(hidden("tcp", "PASS x\r\n"), "PASS x\r\n")
-        XCTAssertEqual(hidden("redis", "*2\r\n$4\r\nAUTH\r\n$3\r\nabc\r\n*2\r\n$3\r\nGET\r\n$1\r\nk\r\n"), "*2\r\n$4\r\nAUTH\r\n$3\r\n***\r\n*2\r\n$3\r\nGET\r\n$1\r\nk\r\n")
-        XCTAssertFalse(hidden("redis", "*3\r\n$4\r\nAUTH\r\n$3\r\nann\r\n$3\r\nabc\r\n").contains("abc"))
-        XCTAssertEqual(hidden("redis", "AUTH abc\r\nGET k\r\n"), "AUTH ***\r\nGET k\r\n")
-        XCTAssertEqual(hidden("nats", #"CONNECT {"user":"ann","pass":"a\"b"}"#), #"CONNECT {"user":"ann","pass":"****"}"#)
-        XCTAssertEqual(hidden("xmpp", "<auth mechanism='PLAIN'>AGFubgBi</auth>"), "<auth mechanism='PLAIN'>********</auth>")
-
-        func bytes(_ parts: Any...) -> Data {
-            parts.reduce(into: Data()) { d, p in if let s = p as? String { d += Data(s.utf8) } else if let b = p as? [Int] { d += b.map { UInt8($0) } } }
-        }
-        func login(_ password: String) -> Data {
-            bytes([0, 0, 0, 8, 4, 210, 22, 47], [0, 0, 0, 18, 0, 3, 0, 0], "user\0ann\0\0", [0x70, 0, 0, 0, 8], password, [0x51, 0, 0, 0, 6], "p\0")
-        }
-        XCTAssertEqual(WireSecrets.hide(login("abc\0"), scheme: "postgres"), login("****"))
-        func amqp(_ password: String) -> Data { bytes("AMQP", [0, 0, 9, 1, 5], "PLAIN", [0, 0, 0, 8], "\0ann\0" + password, [5], "en_US") }
-        XCTAssertEqual(WireSecrets.hide(amqp("abc"), scheme: "amqp"), amqp("***"))
-        // With a will and the properties of version 5.
-        let connect = bytes([0x10, 42], [0, 4], "MQTT", [5, 0xC6, 0, 60, 0], [0, 5], "phone", [0], [0, 1], "w", [0, 4], "gone", [0, 3], "ann", [0, 7], "hunter2")
-        XCTAssertEqual(connect.count, 44)
-        XCTAssertEqual(WireSecrets.hide(connect, scheme: "mqtt"), Data(connect.dropLast(7)) + Data("*******".utf8))
-        // Cut off or damaged anywhere: never past the end, and never the password.
-        for all in [connect, login("abc\0"), amqp("abc")] {
-            for scheme in ["mqtt", "postgres", "amqp", "ftp", "redis"] {
-                for n in 0...all.count { XCTAssertEqual(WireSecrets.hide(Data(all.prefix(n)), scheme: scheme).count, n) }
-                for i in all.indices { var d = all; d[i] = 0xFF; XCTAssertEqual(WireSecrets.hide(d, scheme: scheme).count, all.count) }
-            }
-        }
-        for n in 1..<6 { XCTAssertFalse(hidden("mqtt", Data(connect.dropLast(n))).contains("hu")) }
-    }
-
-    func testAPasswordInPiecesIsHidden() {
-        var e = call()
-        (e.proto, e.scheme) = (.stream, "ftp")
-        let parts = [(true, "USER ann\r\nPA"), (false, "331 PASS hun\r\n"), (true, "SS hun"), (true, "ter2\r\nQUIT\r\n")]
-        let frames = parts.enumerated().map { Frame(id: $0 + 1, fromClient: $1.0, kind: "text", data: Data($1.1.utf8)) }
-        XCTAssertEqual(Redactor.frames(frames, of: e).map { String(decoding: $0.data, as: UTF8.self) }, ["USER ann\r\nPA", "331 PASS hun\r\n", "SS ***", "****\r\nQUIT\r\n"])
-        XCTAssertEqual(Conversation.read(frames, of: e)[1].summary, "331 PASS hun", "one line without its end")
-    }
-
     func testManySmallGRPCMessagesAreQuick() {
         let start = Date()
         XCTAssertNotNil(Protobuf.describeGRPC(Data(count: 5 * 200_000)))
@@ -394,6 +391,12 @@ final class FormatTests: XCTestCase {
         XCTAssertEqual(early("host:api.test OR word"), true)
         XCTAssertEqual(early("host:api.test"), true)
         XCTAssertEqual(early("host:other.test"), false)
+        // Nor is the body there yet.
+        for q in ["body:foo", "-body:foo", "json.a:1", "host:api.test body:foo"] { XCTAssertNil(early(q), q) }
+        for q in ["host:other.test body:foo", "host:other.test -body:foo", "host:other.test OR -host:api.test body:foo"] { XCTAssertEqual(early(q), false, q) }
+        XCTAssertEqual(early("host:api.test OR body:foo"), true)
+        XCTAssertNil(early("host:api.test format:GraphQL"))
+        XCTAssertEqual(early("host:other.test format:GraphQL"), false)
     }
 
     func testAPlainWordIsFoundInsideEncodings() throws {
@@ -429,6 +432,31 @@ final class FormatTests: XCTestCase {
         e.request.headers = [Header("Content-Type", "application/x-www-form-urlencoded")]
         let text = AnalyzerRegistry.searchText(e, Data("u=ya%40ili.net".utf8), Data())
         XCTAssertTrue(text.contains("u=ya@ili.net") && text.contains("/files/ya+b.zip"), text)
+    }
+
+    func testAnEncodedLineBeforeAnotherLineIsRead() {
+        let one = "user=ya@ili.net&text=long enough for a whole line", two = "another text of the next line, which is a longer one"
+        let hex = Data(one.utf8).map { String(format: "%02x", $0) }.joined(), nested = Data(("var=" + hex).utf8).base64EncodedString()
+        XCTAssertFalse(nested.hasSuffix("="))
+        for (s, all) in [(hex + "\nnext line", [one]), (nested + "\r\nnext", ["var=" + hex, one]), (base64URL(one) + "\n" + base64URL(two), [one, two]), (base64URL(two) + "\n" + base64URL(one), [two, one])] {
+            XCTAssertEqual(Encoded.find(inMessage: Data(s.utf8)).map { String(decoding: $0.data, as: UTF8.self) }, all, s)
+            XCTAssertTrue(Encoded.contains("ya@ili.net", in: Data(s.utf8)), s)
+        }
+        // One row in lines, written as JSON does: slashes and line ends with a backslash.
+        let long = Data((String(repeating: "???>>>", count: 40) + one).utf8), lines = long.base64EncodedString(options: [.lineLength64Characters, .endLineWithLineFeed])
+        XCTAssertTrue(lines.contains("/"))
+        let json = lines.replacingOccurrences(of: "/", with: "\\/").replacingOccurrences(of: "\n", with: "\\n")
+        XCTAssertEqual(Encoded.find(inMessage: Data("{\"v\":\"\(json)\"}".utf8)).map(\.data), [long])
+    }
+
+    /// A page of 4 MB took 1.5 GB of memory and more than a minute.
+    func testManyPackedPiecesHaveALimitTogether() {
+        let body = (0..<12).map { n -> String in
+            "\"" + (Data([0x78, 0x9C]) + ContentCoding.deflateRaw(Data("\(n) ".utf8) + Data(repeating: 0x2E, count: 12 << 20))).base64EncodedString() + "\""
+        }.joined(separator: ",")
+        let found = Encoded.find(inMessage: Data(body.utf8))
+        XCTAssertGreaterThan(found.count, 1)
+        XCTAssertLessThanOrEqual(found.reduce(0) { $0 + $1.data.count }, 65 << 20)
     }
 
     func testEncodedValuesInOneMessage() {

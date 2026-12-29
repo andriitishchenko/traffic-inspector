@@ -15,7 +15,7 @@ private let group = MultiThreadedEventLoopGroup(numberOfThreads: 2)
 
 /// A mail session between two ends that the test speaks for.
 final class MailSessionTests: XCTestCase {
-    private var client: ByteStream!, server: ByteStream!, seen = Seen()
+    private var client: ByteStream!, server: ByteStream!, seen = Seen(), limit = 4 << 20
 
     private func stream(_ fd: Int32) async throws -> ByteStream {
         final class Box: @unchecked Sendable { var stream: ByteStream? }
@@ -29,7 +29,7 @@ final class MailSessionTests: XCTestCase {
         XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &f), 0)
         return (try await stream(f[0]), try await stream(f[1]))
     }
-    private func start(_ kind: MailSession.Kind, greeting: String, rules: [Rule] = []) async throws {
+    private func start(_ kind: MailSession.Kind, greeting: String, rules: [Rule] = [], store: SessionStore? = nil, encrypted: Bool = true) async throws {
         let (c, engineClient) = try await pair(), (s, engineServer) = try await pair()
         (client, server) = (c, s)
         let chain = InterceptorChain(), interceptor = RuleInterceptor(), recorder = Recorder(), seen = self.seen
@@ -37,14 +37,32 @@ final class MailSessionTests: XCTestCase {
         chain.interceptors = [interceptor]
         chain.enabled = true
         recorder.onExchange = { seen.add($0) }
-        let session = MailSession(kind: kind, client: engineClient, server: engineServer, host: "h", port: 1, encrypted: true,
-                                  context: ConnectionContext(source: TrafficSource(name: "x")), chain: chain, recorder: recorder, bodyLimit: 4 << 20,
+        recorder.store = store
+        let session = MailSession(kind: kind, client: engineClient, server: engineServer, host: "h", port: 1, encrypted: encrypted,
+                                  context: ConnectionContext(source: TrafficSource(name: "x")), chain: chain, recorder: recorder, bodyLimit: limit,
                                   upgradeServer: {}, upgradeClient: {})
         Task { try? await session.run(); engineClient.close(); engineServer.close() }
         try await server.write(greeting)
         try await expect(client, greeting)
     }
-    override func tearDown() { client?.close(); server?.close() }
+    override func tearDown() {
+        client?.close(); server?.close()
+        ownStore?.close()
+        if let ownStore { try? FileManager.default.removeItem(at: ownStore.url.deletingLastPathComponent()) }
+    }
+    private var ownStore: SessionStore?
+    /// Only what is stored is reported as finished.
+    private func newStore() throws -> SessionStore {
+        if let ownStore { return ownStore }
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("mail-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        ownStore = try SessionStore(url: home.appendingPathComponent("a.tisession"))
+        return ownStore!
+    }
+    private func finished(_ count: Int) async throws -> [Exchange] {
+        for _ in 0..<100 where seen.list.filter(\.isFinished).count < count { try await Task.sleep(for: .milliseconds(20)) }
+        return seen.list.filter(\.isFinished)
+    }
 
     /// The next bytes that arrive, which must be these.
     private func expect(_ s: ByteStream, _ text: String, file: StaticString = #filePath, line: UInt = #line) async throws {
@@ -68,6 +86,27 @@ final class MailSessionTests: XCTestCase {
         try await expect(server, "hello\r\n")
         try await server.write("a2 OK stored\r\n")
         try await expect(client, "a2 OK stored\r\n")
+    }
+
+    /// The answer may be here before anybody asks for it.
+    func testAnAppendAnsweredAtOnce() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("mail-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        let store = try SessionStore(url: home.appendingPathComponent("a.tisession"))
+        defer { store.close(); try? FileManager.default.removeItem(at: home) }
+        // Only what is stored is reported as finished.
+        try await start(.imap, greeting: "* OK hi\r\n", store: store)
+        for n in 1...20 {
+            try await client.write("a\(n) APPEND Drafts {5}\r\n")
+            try await expect(client, "+ Ready\r\n")
+            try await client.write("hello\r\n")
+            try await expect(server, "a\(n) APPEND Drafts {5}\r\n")
+            try await server.write("+ go\r\na\(n) OK stored\r\n")
+            try await expect(server, "hello\r\n")
+            try await expect(client, "a\(n) OK stored\r\n")
+        }
+        for _ in 0..<100 where seen.list.filter({ $0.statusText == "OK stored" }).count < 20 { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(seen.list.map(\.statusText), Array(repeating: "OK stored", count: 20))
     }
 
     func testARefusedAppendIsPassedOn() async throws {
@@ -130,6 +169,273 @@ final class MailSessionTests: XCTestCase {
         try await expect(client, "250 ok\r\n")
         XCTAssertEqual(seen.list.filter { $0.method == "SEND" }.count, 1)
     }
+
+    private func sendMail(_ text: String) async throws {
+        try await client.write("DATA\r\n")
+        try await expect(server, "DATA\r\n")
+        try await server.write("354 go\r\n")
+        try await expect(client, "354 go\r\n")
+        try await client.write(text + ".\r\n")
+    }
+
+    func testAChangedHeaderLeavesTheOthersAsTheyWere() async throws {
+        try await start(.smtp, greeting: "220 hi\r\n", rules: [Rule(name: "h", actions: [.replaceInBody(find: "plan", with: "idea", regex: false), .setHeader(name: "X-A", value: "1")])])
+        try await client.write("DATA\r\n")
+        try await expect(server, "DATA\r\n")
+        try await server.write("354 go\r\n")
+        try await expect(client, "354 go\r\n")
+        let head = Data("References: <a@x>\r\n <b@x>\r\nX-Name: caf".utf8) + [0xE9, 0x0D, 0x0A]
+        try await client.write(head + Data("Subject: plan\r\n\r\nmy plan\r\n.\r\n".utf8))
+        let wanted = head + Data("Subject: idea\r\nX-A: 1\r\n\r\nmy idea\r\n.\r\n".utf8)
+        var got = Data()
+        while !got.suffix(5).elementsEqual(Data("\r\n.\r\n".utf8)), let d = try await server.read(timeout: .seconds(5)) { got += d }
+        XCTAssertEqual(got, wanted, String(decoding: got, as: UTF8.self))
+    }
+
+    func testAMessageWithoutHeadersKeepsItsTextWhenAHeaderIsSet() async throws {
+        try await start(.smtp, greeting: "220 hi\r\n", rules: [Rule(name: "h", actions: [.setHeader(name: "X-A", value: "1")])])
+        try await sendMail("hello\r\n")
+        try await expect(server, "X-A: 1\r\n\r\nhello\r\n.\r\n")
+    }
+
+    func testAMessageWithoutAnAnswerIsRecorded() async throws {
+        try await start(.smtp, greeting: "220 hi\r\n", store: newStore())
+        try await sendMail("Subject: x\r\n\r\nbody\r\n")
+        try await expect(server, "Subject: x\r\n\r\nbody\r\n.\r\n")
+        server.close()
+        let all = try await finished(1)
+        XCTAssertEqual(all.count, 1)
+        XCTAssertNotNil(all.first?.error)
+    }
+
+    func testTheClientHearsThatTheServerHungUp() async throws {
+        for kind in [MailSession.Kind.smtp, .pop3] {
+            try await start(kind, greeting: "220 hi\r\n")
+            try await server.write("421 idle too long\r\n")
+            server.close()
+            try await expect(client, "421 idle too long\r\n")
+            let end = try await client.read(timeout: .seconds(5))
+            XCTAssertNil(end)
+        }
+    }
+
+    func testReceivedMailPassesByteForByte() async throws {
+        try await start(.pop3, greeting: "+OK\r\n")
+        try await client.write("RETR 1\r\n")
+        try await expect(server, "RETR 1\r\n")
+        try await server.write("+OK\r\na\n.b\r\n..c\r\n.\r\n")
+        try await expect(client, "+OK\r\na\n.b\r\n..c\r\n.\r\n")
+    }
+
+    func testAMultilineAnswerToLANG() async throws {
+        try await start(.pop3, greeting: "+OK\r\n")
+        try await client.write("LANG\r\n")
+        try await expect(server, "LANG\r\n")
+        try await server.write("+OK\r\nen English\r\n.\r\n")
+        try await expect(client, "+OK\r\nen English\r\n.\r\n")
+    }
+
+    func testOurAnswerDoesNotLandInsideOneOfTheServer() async throws {
+        try await start(.imap, greeting: "* OK hi\r\n")
+        try await client.write("a1 FETCH 1 BODY[1]\r\n")
+        try await expect(server, "a1 FETCH 1 BODY[1]\r\n")
+        try await server.write("* 1 FETCH (BODY[1] {10}\r\n12345")
+        try await expect(client, "* 1 FETCH (BODY[1] {10}\r\n12345")
+        try await client.write("a2 APPEND Drafts {5}\r\n")
+        try await Task.sleep(for: .milliseconds(300))
+        try await server.write("67890)\r\n")
+        try await expect(client, "67890)\r\n+ Ready\r\n")
+    }
+
+    func testAWholeMessageAfterAnotherPartIsSeen() async throws {
+        try await start(.imap, greeting: "* OK hi\r\n", rules: [Rule(name: "b", side: .response, actions: [.replaceInBody(find: "plan", with: "ideas", regex: false)])], store: newStore())
+        try await client.write("a1 FETCH 7 (BODY[HEADER] BODY[])\r\n")
+        try await server.write("* 7 FETCH (BODY[HEADER] {14}\r\nSubject: x\r\n\r\n BODY[] {18}\r\nSubject: x\r\n\r\nplan)\r\n")
+        try await expect(client, "* 7 FETCH (BODY[HEADER] {14}\r\nSubject: x\r\n\r\n BODY[] {19}\r\nSubject: x\r\n\r\nideas)\r\n")
+        let all = try await finished(1)
+        XCTAssertEqual(all.map(\.target), ["/7"])
+    }
+
+    func testBytesBeforeAReceivedMessageStay() async throws {
+        try await start(.imap, greeting: "* OK hi\r\n")
+        let line = Data("* 1 FETCH (ENVELOPE (\"caf".utf8) + [0xE9] + Data("\" \"about COMPRESS=DEFLATE\") BODY[] {2}\r\nhi)\r\n".utf8), other = Data("* 2 FETCH (ENVELOPE (\"about COMPRESS=DEFLATE\"))\r\n".utf8)
+        try await server.write(line + other)
+        var got = Data()
+        while got.count < line.count + other.count, let d = try? await client.read(timeout: .seconds(3)) { got += d }
+        XCTAssertEqual(got, line + other, String(decoding: got, as: UTF8.self))
+    }
+
+    func testTheAccountOfALogin() async throws {
+        try await start(.imap, greeting: "* OK hi\r\n", store: newStore())
+        var n = 0
+        func account(_ login: String) async throws -> String? {
+            n += 1
+            try await client.write(login + "\r\n")
+            try await expect(server, login + "\r\n")
+            try await server.write("* \(n) FETCH (BODY[] {2}\r\nhi)\r\n")
+            try await expect(client, "* \(n) FETCH (BODY[] {2}\r\nhi)\r\n")
+            return try await finished(n).first { $0.target == "/\(n)" }?.mail?.account
+        }
+        let quoted = try await account(#"a LOGIN "jo \"x\" doe" pw"#), counted = try await account("a LOGIN {2+}\r\nme pw"), plain = try await account("a LOGIN me@x pw")
+        XCTAssertEqual([quoted, counted, plain], ["jo \"x\" doe", "me", "me@x"])
+    }
+
+    func testMailOverTheLimitLeavesALine() async throws {
+        limit = 1000
+        let body = "Subject: big\r\n\r\n" + String(repeating: "0123456789\r\n", count: 200)
+        try await start(.pop3, greeting: "+OK\r\n", store: newStore())
+        try await client.write("RETR 1\r\n")
+        try await expect(server, "RETR 1\r\n")
+        try await server.write("+OK\r\n" + body + ".\r\n")
+        try await expect(client, "+OK\r\n" + body + ".\r\n")
+        try await start(.imap, greeting: "* OK hi\r\n", store: newStore())
+        try await server.write("* 1 FETCH (BODY[] {\(body.utf8.count)}\r\n\(body))\r\n")
+        try await expect(client, "* 1 FETCH (BODY[] {\(body.utf8.count)}\r\n\(body))\r\n")
+        try await client.write("a APPEND Drafts {\(body.utf8.count)+}\r\n\(body)\r\n")
+        try await expect(server, "a APPEND Drafts {\(body.utf8.count)+}\r\n\(body)\r\n")
+        let all = try await finished(3)
+        XCTAssertEqual(all.map(\.method), ["RETR", "FETCH", "APPEND"])
+        XCTAssertTrue(all.allSatisfy { $0.note?.contains("over the size limit") == true })
+        XCTAssertEqual(all.map { $0.request.bodySize + $0.response.bodySize }, Array(repeating: body.utf8.count, count: 3))
+    }
+
+    func testDATAWithASpaceBehindIt() async throws {
+        try await start(.smtp, greeting: "220 hi\r\n")
+        try await client.write("DATA \r\n")
+        try await expect(server, "DATA \r\n")
+        try await server.write("354 go\r\n")
+        try await expect(client, "354 go\r\n")
+        try await client.write("Subject: x\r\n\r\nb\r\n.\r\n")
+        try await expect(server, "Subject: x\r\n\r\nb\r\n.\r\n")
+    }
+
+    func testPipelinedLoginsAreShownAndMessagesAreNot() {
+        func log(_ kind: MailSession.Kind, _ parts: [(Bool, String)]) -> String {
+            var out = ""
+            let log = MailLog(kind) { out += String(decoding: $1, as: UTF8.self) }
+            for (c, s) in parts { log.feed(fromClient: c, Data(s.utf8)) }
+            return out
+        }
+        let smtp = log(.smtp, [(true, "EHLO x\r\nAUTH LOGIN\r\n"), (false, "250 ok\r\n"), (false, "334 VXNlcm5hbWU6\r\n"), (true, "secret\r\n"), (false, "334 UGFzc3dvcmQ6\r\n"), (true, "secret\r\n"), (false, "235 ok\r\n"), (true, "QUIT\r\n")])
+        XCTAssertTrue(smtp.hasSuffix("secret\r\n235 ok\r\nQUIT\r\n"), smtp)
+        let pop = log(.pop3, [(true, "CAPA\r\nAUTH PLAIN\r\n"), (false, "+OK\r\n.\r\n+ \r\n"), (true, "secret\r\nRETR 1\r\n"), (false, "+OK\r\n+OK\r\nprivate\r\n.\r\n")])
+        XCTAssertTrue(pop.contains("secret\r\nRETR 1"), pop)
+        XCTAssertFalse(pop.contains("private"), "the answer to a login's line is not taken for that to RETR: \(pop)")
+        let retr = log(.pop3, [(true, "PASS x\r\nRETR 1\r\n"), (false, "+OK\r\n+OK\r\nprivate\r\n.\r\n")])
+        XCTAssertFalse(retr.contains("private"), retr)
+        let bare = log(.smtp, [(true, "DATA\r\n"), (false, "354 go\r\n"), (true, "a\n.\r\nprivate\r\n.\r\n")])
+        XCTAssertFalse(bare.contains("private"), bare)
+    }
+
+    func testGreetingsThatDoNotNameTheProtocol() {
+        XCTAssertEqual(ProtocolGuess.mail(Data("+OK Dovecot ready.\r\n".utf8)), .pop3)
+        XCTAssertEqual(ProtocolGuess.mail(Data("* OK Dovecot ready.\r\n".utf8)), .imap)
+    }
+
+    func testAnswersAfterTheClientEndedItsSide() async throws {
+        try await start(.imap, greeting: "* OK hi\r\n", encrypted: false)
+        try await client.write("a SELECT x\r\nb LOGOUT\r\n")
+        await client.finish()
+        try await expect(server, "a SELECT x\r\nb LOGOUT\r\n")
+        let end = try await server.read(timeout: .seconds(5))
+        XCTAssertNil(end)
+        try await server.write("* BYE\r\nb OK\r\n")
+        try await expect(client, "* BYE\r\nb OK\r\n")
+    }
+
+    func testSTARTTLSAfterARefusedLogin() async throws {
+        try await start(.imap, greeting: "* OK hi\r\n", encrypted: false)
+        for (command, answer) in [("a LOGIN me pw", "a NO use TLS"), ("b AUTHENTICATE PLAIN", "+ "), ("AAAA", "b NO use TLS")] {
+            try await client.write(command + "\r\n")
+            try await expect(server, command + "\r\n")
+            try await server.write(answer + "\r\n")
+            try await expect(client, answer + "\r\n")
+        }
+        try await client.write("c STARTTLS\r\n")
+        try await expect(server, "c STARTTLS\r\n")
+        // Sent with the answer, so only a session that knows of STARTTLS refuses it.
+        try await server.write("c OK go\r\n* injected\r\n")
+        try await expect(client, "")
+        let end = try await client.read(timeout: .seconds(5))
+        XCTAssertNil(end)
+    }
+
+    func testTheRecordOfASessionBeginsWithTheCommandThatShowedItIsMail() async throws {
+        let (app, stream) = try await pair(), seen = Guarded("")
+        let log = MailLog(.imap) { fromClient, d in seen.withLock { $0 += (fromClient ? ">" : "<") + String(decoding: d, as: UTF8.self) } }
+        try await app.write("a AUTHENTICATE PLAIN\r\n")
+        let first = try await stream.read(timeout: .seconds(5))
+        await stream.unread(try XCTUnwrap(first))
+        await stream.observe { log.feed(fromClient: $0, $1) }
+        _ = try await stream.read(timeout: .seconds(5))
+        try await stream.write("+ \r\n")
+        try await app.write("AG1lAHB3\r\n")
+        _ = try await stream.read(timeout: .seconds(5))
+        XCTAssertEqual(seen.value, ">a AUTHENTICATE PLAIN\r\n<+ \r\n>AG1lAHB3\r\n")
+        app.close()
+        stream.close()
+    }
+
+    /// What `Splice` makes of two sides that the test speaks for.
+    private func splice() async throws -> Task<Splice.End, Never> {
+        let (c, engineClient) = try await pair(), (s, engineServer) = try await pair()
+        (client, server) = (c, s)
+        let log = StreamLog(Recorder(), ConnectionContext(source: TrafficSource(name: "x")), host: "h", port: 1, client: engineClient, server: engineServer, secure: false, limit: 1000)
+        return Task { await Splice(engineClient, engineServer, log, findsMail: true, findsTLS: true, findsHTTP: true).run(early: Data()) }
+    }
+
+    func testAClientGoesOnAfterTheServerEndedItsSide() async throws {
+        let task = try await splice()
+        try await server.write("send it\r\n")
+        await server.finish()
+        try await expect(client, "send it\r\n")
+        let end = try await client.read(timeout: .seconds(5))
+        XCTAssertNil(end)
+        for _ in 0..<3 {
+            try await client.write("more")
+            try await expect(server, "more")
+        }
+        await client.finish()
+        let last = try await server.read(timeout: .seconds(5))
+        XCTAssertNil(last)
+        server.close()
+        guard case .closed = await task.value else { return XCTFail() }
+    }
+
+    func testAGreetingLikeThatOfAMailServer() async throws {
+        let other = try await splice()
+        try await server.write("+OK game 1.0\r\n")
+        try await expect(client, "+OK game 1.0\r\n")
+        try await server.write("tick\r\n")
+        try await expect(client, "tick\r\n")
+        try await client.write("no line end")
+        try await expect(server, "no line end")
+        client.close()
+        server.close()
+        guard case .closed = await other.value else { return XCTFail() }
+
+        for (greeting, first, kind) in [("+OK Dovecot ready.\r\n", "CAPA\r\n", MailSession.Kind.pop3), ("* OK Dovecot ready.\r\n", "1 capability\r\n", .imap)] {
+            let mail = try await splice()
+            try await server.write(greeting)
+            try await expect(client, greeting)
+            try await client.write(first)
+            guard case .mail(let found, let seen) = await mail.value else { return XCTFail(greeting) }
+            XCTAssertEqual(found, kind)
+            XCTAssertEqual(seen, Data(greeting.utf8))
+        }
+    }
+
+    /// Taken for something else, the login would be recorded with its password.
+    func testAFirstCommandInPiecesAfterSuchAGreeting() async throws {
+        let mail = try await splice()
+        try await server.write("* OK ready.\r\n")
+        try await expect(client, "* OK ready.\r\n")
+        for piece in ["a", "1 LO", "GIN me pw\r\n"] {
+            try await client.write(piece)
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        guard case .mail(.imap, _) = await mail.value else { return XCTFail() }
+    }
 }
 
 /// A device's packets, made by hand, into the tunnel's network.
@@ -170,6 +476,17 @@ final class TunnelTests: XCTestCase {
         p.ingress.proxyPort = 0
         change(&p)
         try await engine.apply(p)
+    }
+
+    /// It is compared with what was confirmed, in numbers that go around every 4 GB.
+    func testTheEndOfALossStaysNearOnALongDownload() {
+        XCTAssertEqual(TunnelNetwork.recovery(5000, confirmed: 3000), 5000, "not made good yet")
+        var recover: UInt32 = 5000, una = recover
+        for _ in 0..<40 {
+            una &+= 1 << 28
+            recover = TunnelNetwork.recovery(recover, confirmed: una)
+            XCTAssertEqual(recover, una, "nothing is lost")
+        }
     }
 
     // MARK: Packets
@@ -310,17 +627,32 @@ final class TunnelTests: XCTestCase {
     }
     private final class Says: ChannelInboundHandler, @unchecked Sendable {
         typealias InboundIn = ByteBuffer
-        let answer: Data
-        init(_ answer: Data) { self.answer = answer }
-        func channelRead(context: ChannelHandlerContext, data: NIOAny) { context.writeAndFlush(NIOAny(ByteBuffer(bytes: answer)), promise: nil) }
+        let answer: Data, closes: Bool
+        init(_ answer: Data, closes: Bool) { self.answer = answer; self.closes = closes }
+        func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+            context.writeAndFlush(NIOAny(ByteBuffer(bytes: answer)), promise: nil)
+            if closes { context.close(promise: nil) }
+        }
     }
-    private func startServer(_ answer: Data) async throws -> Int {
-        let c = try await ServerBootstrap(group: group).childChannelInitializer { $0.pipeline.addHandler(Says(answer)) }.bind(host: "127.0.0.1", port: 0).get()
+    private func startServer(_ answer: Data, closes: Bool = false) async throws -> Int {
+        let c = try await ServerBootstrap(group: group).childChannelInitializer { $0.pipeline.addHandler(Says(answer, closes: closes)) }.bind(host: "127.0.0.1", port: 0).get()
         channels.append(c)
         return try XCTUnwrap(c.localAddress?.port)
     }
 
     // MARK: Tests
+
+    func testAKeepaliveIsAnswered() async throws {
+        engine.upstream.addresses["203.0.113.9:7000"] = ("127.0.0.1", try await startServer(Data("hi".utf8)))
+        let ack = try await connect(Self.server, 4001, 7000)
+        try await send(tcp(Self.server, 4001, 7000, 2, ack, 0x10, 65535))
+        _ = out.take()
+        try await send(tcp(Self.server, 4001, 7000, 1, ack, 0x10, 65535))
+        let got = try await packets(), answer = try XCTUnwrap(got.first)
+        XCTAssertEqual(answer[33], 0x10)
+        XCTAssertEqual(answer.be32(28), 2)
+        XCTAssertEqual(answer.count, 40)
+    }
 
     /// How the connection fares while the device's window stays closed for many more timer runs than it takes to give up.
     private func closedWindow(answers: Bool) async throws -> (reset: Bool, probes: Int) {
@@ -348,6 +680,144 @@ final class TunnelTests: XCTestCase {
     func testAConnectionEndsWhenTheDeviceIsSilent() async throws {
         let r = try await closedWindow(answers: false)
         XCTAssertTrue(r.reset)
+    }
+
+    /// The byte that asks at a closed window is thrown away; what is left must not wait for the slow timer once there is room.
+    func testAWindowThatOpensIsFilledAtOnce() async throws {
+        network.firstWait = 1000
+        engine.upstream.addresses["203.0.113.9:7000"] = ("127.0.0.1", try await startServer(Data(count: 3100)))
+        var ack = try await connect(Self.server, 4003, 7000), asked = false
+        try await send(tcp(Self.server, 4003, 7000, 2, ack, 0x18, 3000, Data("hi".utf8)))
+        for _ in 0..<1000 where !asked {
+            for p in out.take() where p.count > 40 && p.be32(24) == ack {
+                if p.count == 41 { asked = true } else { ack = ack &+ UInt32(p.count - 40) }
+                try await send(tcp(Self.server, 4003, 7000, 4, ack, 0x10, 0))
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(asked)
+        _ = out.take()
+        try await send(tcp(Self.server, 4003, 7000, 4, ack, 0x10, 60_000))
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(out.take().filter { $0.be32(24) == ack }.map(\.count), [140])
+    }
+
+    /// Restarted, it may use the same port again: our answer lets it reset the old connection and ask again.
+    func testADeviceThatForgotAConnectionHearsOfIt() async throws {
+        engine.upstream.addresses["203.0.113.9:7000"] = ("127.0.0.1", try await startServer(Data("hi".utf8)))
+        let ack = try await connect(Self.server, 4004, 7000)
+        try await send(tcp(Self.server, 4004, 7000, 2, ack, 0x10, 65535))
+        _ = out.take()
+        try await send(tcp(Self.server, 4004, 7000, 900_000, 0, 2, 65535))
+        let answers = try await packets(), answer = try XCTUnwrap(answers.first)
+        XCTAssertEqual(answer[33], 0x10)
+        XCTAssertEqual(answer.be32(28), 2)
+        try await send(tcp(Self.server, 4004, 7000, 2, 0, 4, 0))
+        _ = try await connect(Self.server, 4004, 7000)
+    }
+
+    func testAConnectionTheDeviceNeverClosesIsForgotten() async throws {
+        network.lastWait = .milliseconds(100)
+        LastWord.patience.withLock { $0 = .milliseconds(100) }
+        defer { LastWord.patience.withLock { $0 = .seconds(60) } }
+        engine.upstream.addresses["203.0.113.9:7000"] = ("127.0.0.1", try await startServer(Data("bye".utf8), closes: true))
+        var ack = try await connect(Self.server, 4005, 7000), ended = false
+        try await send(tcp(Self.server, 4005, 7000, 2, ack, 0x18, 65535, Data("hi".utf8)))
+        for _ in 0..<500 where !ended {
+            for p in out.take() where p.be32(24) == ack { ack = ack &+ UInt32(p.count - 40); if p[33] & 1 != 0 { ack = ack &+ 1; ended = true } }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(ended)
+        try await send(tcp(Self.server, 4005, 7000, 4, ack, 0x10, 65535))
+        try await Task.sleep(for: .seconds(1))
+        _ = out.take()
+        try await send(tcp(Self.server, 4005, 7000, 4, ack, 0x10, 65535))
+        XCTAssertEqual(out.take().map { $0[33] & 4 }, [4], "not known any more")
+    }
+
+    private func datagram(_ from: UInt16, _ port: UInt16) -> Data {
+        var u = Data()
+        u.add16(from); u.add16(port); u.add16(9); u.add16(0)
+        return ip(17, Self.server, u + [1])
+    }
+    func testVeryManyDatagramFlowsLeaveRoomForNames() async throws {
+        try await startResolver()
+        for i in 0..<600 { engine.upstream.addresses["203.0.113.9:\(20_000 + i)"] = ("127.0.0.1", 9) }
+        for i in 0..<600 as Range<UInt16> { try await send(datagram(6000, 20_000 + i)) }
+        try await send(question(10_000, "web.test"))
+        let answers = try await packets()
+        XCTAssertEqual(answers.first?.be16(20), 53)
+    }
+
+    /// No socket for lack of files: once there are some again, the same two ports work.
+    func testADatagramFlowWithoutASocketIsNotKept() async throws {
+        let port = UInt16(try await startEcho()), network = self.network!, packet = datagram(6001, port)
+        try await loop.submit {
+            var old = rlimit(), files: [Int32] = []
+            getrlimit(RLIMIT_NOFILE, &old)
+            var few = old
+            few.rlim_cur = min(old.rlim_cur, 400)
+            setrlimit(RLIMIT_NOFILE, &few)
+            while case let f = dup(0), f >= 0 { files.append(f) }
+            network.receive(packet)
+            files.forEach { Darwin.close($0) }
+            setrlimit(RLIMIT_NOFILE, &old)
+        }.get()
+        try await Task.sleep(for: .milliseconds(100))
+        try await send(packet)
+        let answers = try await packets()
+        XCTAssertEqual(answers.first?.last, 1)
+    }
+
+    private final class Long: ChannelInboundHandler, @unchecked Sendable {
+        typealias InboundIn = AddressedEnvelope<ByteBuffer>
+        let answer: Data
+        init(_ answer: Data) { self.answer = answer }
+        func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+            context.writeAndFlush(NIOAny(AddressedEnvelope(remoteAddress: unwrapInboundIn(data).remoteAddress, data: ByteBuffer(bytes: answer))), promise: nil)
+        }
+    }
+    func testALongDatagramArrivesInPieces() async throws {
+        for size in [1252, 1253, 5000] {
+            let answer = Data((0..<size).map { UInt8($0 % 251) })
+            let c = try await DatagramBootstrap(group: group).channelInitializer { $0.pipeline.addHandler(Long(answer)) }.bind(host: "127.0.0.1", port: 0).get()
+            channels.append(c)
+            let port = try XCTUnwrap(c.localAddress?.port)
+            engine.upstream.addresses["203.0.113.9:\(port)"] = ("127.0.0.1", port)
+            engine.upstream.addresses["2001:db8::9:\(port)"] = ("127.0.0.1", port)
+            try await send(datagram(6002, UInt16(port)))
+            var got = try await packets(size <= 1252 ? 1 : (size + 8 + 1255) / 1256), whole = Data()
+            for (i, p) in got.enumerated() {
+                XCTAssertLessThanOrEqual(p.count, TunnelNetwork.mtu)
+                XCTAssertEqual(TunnelNetwork.checksum(p.prefix(20)), 0)
+                XCTAssertEqual(Int(p.be16(2)), p.count)
+                XCTAssertEqual(p.be16(4), got[0].be16(4))
+                XCTAssertEqual(Int(p.be16(6) & 0x1FFF) * 8, whole.count)
+                XCTAssertEqual(p.be16(6) & 0x2000 != 0, i < got.count - 1)
+                whole += p.dropFirst(20)
+            }
+            XCTAssertEqual(Data(whole.dropFirst(8)), answer)
+            var pseudo = Self.server + Self.device + [0, 17]
+            pseudo.add16(UInt16(whole.count))
+            XCTAssertEqual(TunnelNetwork.checksum(pseudo + whole), 0)
+
+            // The same over IPv6, where the pieces have a header of their own.
+            var u = Data()
+            u.add16(6003); u.add16(UInt16(port)); u.add16(9); u.add16(0)
+            try await send(ip6(17, Self.server6, u + [1]))
+            got = try await packets((size + 8 + 1231) / 1232)
+            whole = Data()
+            for (i, p) in got.enumerated() {
+                XCTAssertLessThanOrEqual(p.count, TunnelNetwork.mtu)
+                XCTAssertEqual(Int(p.be16(4)), p.count - 40)
+                XCTAssertEqual([p[6], p[40]], [44, 17])
+                XCTAssertEqual(Int(p.be16(42) & 0xFFF8), whole.count)
+                XCTAssertEqual(p.be16(42) & 1 != 0, i < got.count - 1)
+                XCTAssertEqual(p.be32(44), got[0].be32(44))
+                whole += p.dropFirst(48)
+            }
+            XCTAssertEqual(Data(whole.dropFirst(8)), answer)
+        }
     }
 
     func testManyNamesAreLookedUpInARow() async throws {
@@ -418,17 +888,22 @@ final class TunnelTests: XCTestCase {
         XCTAssertEqual(Set(all.filter { $0.error == nil }.map(\.host)), ["n200", "again"])
     }
 
-    func testDatagramsAreRecorded() async throws {
-        final class Echo: ChannelInboundHandler, @unchecked Sendable {
-            typealias InboundIn = AddressedEnvelope<ByteBuffer>
-            func channelRead(context: ChannelHandlerContext, data: NIOAny) { context.writeAndFlush(data, promise: nil) }
-        }
+    private final class Echo: ChannelInboundHandler, @unchecked Sendable {
+        typealias InboundIn = AddressedEnvelope<ByteBuffer>
+        func channelRead(context: ChannelHandlerContext, data: NIOAny) { context.writeAndFlush(data, promise: nil) }
+    }
+    private func startEcho() async throws -> Int {
         let c = try await DatagramBootstrap(group: group).channelInitializer { $0.pipeline.addHandler(Echo()) }.bind(host: "127.0.0.1", port: 0).get()
         channels.append(c)
-        engine.upstream.addresses["203.0.113.9:\(c.localAddress!.port!)"] = ("127.0.0.1", c.localAddress!.port!)
+        let port = try XCTUnwrap(c.localAddress?.port)
+        engine.upstream.addresses["203.0.113.9:\(port)"] = ("127.0.0.1", port)
+        return port
+    }
+    func testDatagramsAreRecorded() async throws {
+        let port = UInt16(try await startEcho())
         for n in [1, 2, 4] as [UInt8] {
             var u = Data()
-            u.add16(6000); u.add16(UInt16(c.localAddress!.port!)); u.add16(8 + 13); u.add16(0)
+            u.add16(6000); u.add16(port); u.add16(8 + 13); u.add16(0)
             try await send(ip(17, Self.server, u + Data([0x80, 0, 0, n, 0, 0, 0, 0, 0, 0, 0, 9, 1])))
             let back = try await packets()
             XCTAssertEqual(back.first?.last, 1)
@@ -501,19 +976,34 @@ final class TunnelTests: XCTestCase {
         var last = Data()
         last.add32(24_999)
         XCTAssertEqual(names[last], "n24999")
+        // One looked up again a moment ago is not among the oldest.
+        names = RecentNames()
+        names.add(last, "often")
+        for i in 0..<30_000 { var a = Data(); a.add32(UInt32(i) + 100_000); names.add(a, "n"); if i % 1000 == 0 { names.add(last, "often") } }
+        XCTAssertEqual(names[last], "often")
+        for i in 0..<Int(RecentNames.most) / 2 - 1 { var a = Data(); a.add32(UInt32(i)); names.add(a, "n") }
+        XCTAssertLessThanOrEqual(names.count, RecentNames.most)
     }
 
     func testFTPPortsBelongToTheirCommand() {
         let all = FTPTransfers(), id = UUID()
         var c = FTPControl()
-        func feed(_ s: String, _ fromClient: Bool) { c.feed(Data(s.utf8), fromClient: fromClient, address: "203.0.113.9", control: id, transfers: all) }
+        func feed(_ s: String, _ fromClient: Bool) { c.feed(Data(s.utf8), fromClient: fromClient, address: "203.0.113.9", host: "ftp.example", control: id, transfers: all) }
         feed("227 Entering Passive Mode (10,0,0,1,200,13)\r\n", false)
         feed("RETR re", true); feed("port.pdf\r\n", true)
         feed("229 Entering Extended Passive Mode (|||51300|)\r\n", false)
         feed("STOR b.txt\r\n", true)
+        XCTAssertTrue(all.expects("203.0.113.9", address: nil, 51300) && all.expects("ftp.test", address: "203.0.113.9", 51300) && all.expects("ftp.example", address: nil, 51300))
+        XCTAssertFalse(all.expects("203.0.113.9", address: nil, 1300) || all.expects("ftp.test", address: nil, 51300))
         XCTAssertEqual(all.take("203.0.113.9", 51300), "STOR b.txt")
         XCTAssertEqual(all.take("203.0.113.9", 200 << 8 | 13), "RETR report.pdf")
         XCTAssertNil(all.take("203.0.113.9", 51300))
+        XCTAssertEqual(FTPControl.port("229 Entering Extended Passive Mode (|1|10.0.0.1|6275|)"), 6275)
+        feed("229 Entering Extended Passive Mode (|||51301|)\r\n", false); feed("STOR c\r\n", true)
+        feed("229 Entering Extended Passive Mode (|||51302|)\r\n", false)
+        all.close(id)
+        XCTAssertTrue(all.expects("ftp.example", address: nil, 51301), "a file may still be on its way")
+        XCTAssertFalse(all.expects("ftp.example", address: nil, 51302), "never used")
     }
 
     func testAGreetingAloneIsNotFTP() {
@@ -555,6 +1045,7 @@ final class TunnelTests: XCTestCase {
             engine.recorder.flush()
         }
         XCTAssertEqual(seen.list.filter(\.proto.isHTTP).map(\.host), ["shop.test"])
+        XCTAssertEqual(seen.list.filter(\.proto.isHTTP).map { $0.request.headers.first("Host") }, ["shop.test"])
     }
 }
 
@@ -579,6 +1070,60 @@ final class RecorderTests: XCTestCase {
         XCTAssertNotNil(seen.list.first?.endedAt)
         XCTAssertEqual(try store.exchanges().map(\.target), ["/begun"])
         store.close()
+    }
+
+    func testWhatIsStillOpenAtTheEndIsStored() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).tisession")
+        defer { SessionLibrary.delete(url) }
+        let recorder = Recorder(), store = try SessionStore(url: url)
+        recorder.store = store
+        var e = Exchange(flowID: UUID(), source: TrafficSource(name: "A"), proto: .http1, interception: .plaintext, scheme: "ws", host: "h", port: 80, method: "GET", target: "/ws")
+        recorder.update(e)
+        e.status = 101
+        recorder.update(e)
+        recorder.close()
+        recorder.finish(e)
+        recorder.flush()
+        let all = try store.exchanges()
+        XCTAssertEqual(all.map(\.status), [101])
+        XCTAssertNotNil(all.first?.endedAt)
+        XCTAssertEqual(all.first?.note, "Still open when the session ended")
+        store.close()
+    }
+
+    /// Its messages must have an exchange in either file, and what is stored later belongs to the new one.
+    func testAWebSocketThatOutlivesItsSession() throws {
+        let urls = (0..<2).map { _ in FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).tisession") }
+        defer { urls.forEach(SessionLibrary.delete) }
+        let recorder = Recorder(), old = try SessionStore(url: urls[0]), new = try SessionStore(url: urls[1]), seen = Seen()
+        recorder.store = old
+        func exchange(_ target: String) -> Exchange {
+            Exchange(flowID: UUID(), source: .unknown, proto: .http1, interception: .plaintext, scheme: "http", host: "h", port: 80, method: "GET", target: target)
+        }
+        let socket = exchange("/ws"), plain = exchange("/plain"), ended = exchange("/ended")
+        for e in [socket, plain, ended] { recorder.update(e) }
+        recorder.frame(Frame(id: 1, fromClient: true, kind: "text", data: Data("a".utf8)), of: socket.id)
+        recorder.finish(ended)
+        recorder.flush()
+        recorder.onExchange = { seen.add($0) }
+        var marked = socket
+        marked.comment = "mine"
+        XCTAssertEqual(recorder.turn(to: new, shown: [marked]) { seen.list.count }, 0)
+        XCTAssertEqual(Set(seen.list.map(\.target)), ["/ws", "/plain"], "they go on in the new session")
+        recorder.frame(Frame(id: 2, fromClient: true, kind: "text", data: Data("b".utf8)), of: socket.id)
+        recorder.finish(socket)
+        recorder.finish(plain)
+        recorder.close()
+        let before = try old.exchanges(), after = try new.exchanges()
+        XCTAssertEqual(Set(before.map(\.target)), ["/ws", "/ended"])
+        let kept = before.first { $0.id == socket.id }
+        XCTAssertEqual(kept?.note, "Still open when the session ended")
+        XCTAssertEqual(kept?.comment, "mine")
+        XCTAssertEqual(Set(after.map(\.target)), ["/ws", "/plain"])
+        XCTAssertEqual(old.frames(socket.id).map(\.id), [1])
+        XCTAssertEqual(new.frames(socket.id).map(\.id), [2])
+        old.close()
+        new.close()
     }
 
     func testTooMuchWaitingIsKeptWithoutItsBody() throws {

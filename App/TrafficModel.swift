@@ -57,13 +57,20 @@ final class TrafficModel: Identifiable {
                 e.flagged = exchanges[i].flagged
                 exchanges[i] = e
                 // Marks made while it was still open are not in the file yet.
-                if e.isFinished, !wasFinished, e.flagged || e.comment != nil { try? store.save(e) }
+                if e.isFinished, !wasFinished, e.flagged || e.comment != nil {
+                    do { try store.save(e) } catch { AppModel.shared.notice = "The flag or comment could not be stored: \(error.localizedDescription)" }
+                }
             } else {
                 positions[e.id] = exchanges.count
                 exchanges.append(e)
             }
         }
-        let node = self.node, store = self.store, current = generation, changed = batch.compactMap { exchange($0.id) }
+        look(at: batch.map(\.id))
+    }
+
+    /// Whether these pass the filter now.
+    private func look(at ids: [UUID]) {
+        let node = self.node, store = self.store, current = generation, changed = ids.compactMap(exchange)
         let previous = work
         work = Task {
             // What stops this one also stops the one it waits for, which may be going through every body.
@@ -124,20 +131,27 @@ final class TrafficModel: Identifiable {
         refilter()
     }
 
-    func delete(_ ids: Set<UUID>) {
-        do { try store.delete(Array(ids)) } catch { return }
+    func delete(_ ids: Set<UUID>) throws {
+        try store.delete(Array(ids))
         exchanges.removeAll { ids.contains($0.id) }
         positions = Dictionary(uniqueKeysWithValues: exchanges.enumerated().map { ($1.id, $0) })
         selection.subtract(ids)
         rebuild()
     }
 
-    func annotate(_ id: UUID, _ change: (inout Exchange) -> Void) { annotate([id], change) }
-    func annotate(_ ids: [UUID], _ change: (inout Exchange) -> Void) {
-        for i in ids.compactMap({ positions[$0] }) {
-            change(&exchanges[i])
-            if exchanges[i].isFinished { try? store.save(exchanges[i]) }
+    func annotate(_ id: UUID, _ change: (inout Exchange) -> Void) throws { try annotate([id], change) }
+    func annotate(_ ids: [UUID], _ change: (inout Exchange) -> Void) throws {
+        defer {
+            rebuild()
+            // The filter may ask for comments and flags.
+            look(at: ids)
         }
-        rebuild()
+        for i in ids.compactMap({ positions[$0] }) {
+            var e = exchanges[i]
+            change(&e)
+            // First into the file: what is shown must still be there at the next opening.
+            if e.isFinished { try store.save(e) }
+            exchanges[i] = e
+        }
     }
 }

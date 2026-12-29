@@ -6,6 +6,7 @@ struct MainView: View {
     @Environment(\.openWindow) private var openWindow
     @State private var newProfile = false
     @State private var profileName = ""
+    @State private var deletesProfile = false
 
     var body: some View {
         @Bindable var model = model
@@ -32,6 +33,9 @@ struct MainView: View {
             Button("Save") { if !profileName.isEmpty { model.duplicateProfile(named: profileName) } }
             Button("Cancel", role: .cancel) {}
         }
+        .confirmationDialog("Delete the profile “\(model.profile.name)”?", isPresented: $deletesProfile) {
+            Button("Delete", role: .destructive) { model.deleteProfile() }
+        } message: { Text("Its rules, breakpoints, saved filters and settings go with it. This cannot be undone.") }
     }
 
     private func recovery(_ url: URL) -> some View {
@@ -88,7 +92,7 @@ struct MainView: View {
                 Button("Save as New Profile…") { profileName = model.profile.name + " copy"; newProfile = true }
                 Button("Export Profile…") { SessionFiles.exportProfile(model) }
                 Button("Import Profile…") { SessionFiles.importProfile(model) }
-                Button("Delete This Profile") { model.deleteProfile() }.disabled(model.profiles.count < 2)
+                Button("Delete This Profile…") { deletesProfile = true }.disabled(model.profiles.count < 2)
             } label: { Label(model.profile.name, systemImage: "person.crop.rectangle.stack").labelStyle(.titleAndIcon) }
             .help("Profile: all settings, filters, rules and breakpoints together")
 
@@ -131,7 +135,7 @@ private struct Sidebar: View {
             Section("Change traffic") {
                 item(.rules, "Rules", "arrow.triangle.branch", count(model.profile.rules.filter(\.enabled).count))
                 item(.breakpoints, "Breakpoints", "pause.circle", count(model.profile.breakpoints.filter(\.enabled).count))
-                item(.network, "Bad network", "wifi.exclamationmark", model.kernelLoss ? "kernel" : model.profile.conditions.enabled ? model.profile.conditions.name : nil)
+                item(.network, "Bad network", "wifi.exclamationmark", model.kernelLoss ? "kernel" : model.profile.conditions.enabled ? model.profile.conditions.label : nil)
             }
             Section("Other sources") {
                 ForEach(model.modules.all, id: \.info.id) { m in
@@ -182,16 +186,25 @@ struct ListField<Value: Equatable>: View {
     var prompt: String
     @Binding var values: [Value]
     var parse: (String) -> Value?
+    @Environment(AppModel.self) private var model
+    /// What is in the field, and what the list gave it: only what was typed since goes back.
     @State private var text = ""
+    @State private var taken = ""
     @FocusState private var focused: Bool
 
     private var shown: String { values.map { "\($0)" }.joined(separator: ", ") }
-    private func commit() { values = text.split(whereSeparator: { ",\n ".contains($0) }).compactMap { parse(String($0)) }; text = shown }
+    private func show() { text = shown; taken = text }
+    private func commit() {
+        if text != taken { values = text.split(whereSeparator: { ",\n ".contains($0) }).compactMap { parse(String($0)) } }
+        show()
+    }
 
     var body: some View {
         TextField(title, text: $text, prompt: Text(prompt), axis: .vertical).lineLimit(1...6).focused($focused)
-            .onAppear { text = shown }
-            .onChange(of: values) { if !focused { text = shown } }
+            .onAppear(perform: show)
+            .onChange(of: values) { if !focused || text == taken { show() } }
+            // What was typed for one profile does not belong into the next.
+            .onChange(of: model.profile.id) { show() }
             .onChange(of: focused) { if !focused { commit() } }
             .onSubmit(commit)
             .onDisappear { if focused { commit() } }

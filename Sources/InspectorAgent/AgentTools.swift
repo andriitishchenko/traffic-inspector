@@ -27,24 +27,22 @@ public final class AgentTools {
     public var onRefused: ((_ client: String) -> Void)?
     /// Files that calls under way have names for, but that may not exist yet.
     var writing: Set<String> = []
-    private var opened: [(url: URL, store: SessionStore, exchanges: [Exchange])] = []
+    private var opened: [(url: URL, stamp: [String], store: SessionStore, exchanges: [Exchange])] = []
 
     public init(host: AgentHost, policy: @escaping () -> AgentPolicy) { self.host = host; self.policy = policy }
 
     public func call(_ name: String, _ arguments: JSONValue, client: String) async -> ToolResult {
         guard let tool = AgentTool.named(name) else { return ToolResult(text: "No tool “\(name)”. There are: \(AgentTool.all.map(\.name).joined(separator: ", "))", isError: true) }
-        var log = Call(client: client, tool: name, arguments: Render.cut(Redactor.text(arguments.text()), 500).text)
+        var log = Call(client: client, tool: name, arguments: Render.cut(arguments.text(), 500).text)
         defer { onCall?(log) }
         do {
             // The manual tells nothing about the user.
             if name != "guide" { try permit(tool, arguments, client) }
+            guard arguments.object != nil else { throw AgentError("\(name): the arguments are not a JSON object") }
             let unknown = Set((arguments.object ?? [:]).keys).subtracting(tool.properties.map(\.0))
             if !unknown.isEmpty { throw AgentError("\(name) has no \(unknown.sorted().joined(separator: ", ")). It takes: \(tool.properties.map(\.0).joined(separator: ", "))") }
             for (key, schema) in tool.properties { if let v = arguments[key] { try Self.check(v, schema, "\(name): \(key)") } }
             for key in tool.required where arguments[key] == nil { throw AgentError("\(name) needs “\(key)”") }
-            if arguments.text().contains(Redactor.mark) {
-                throw AgentError("\(Redactor.mark) stands for a secret that is hidden from you; writing it would destroy the secret. Name only the fields you change (set_headers, set_json), or repeat a recorded request with from_id.")
-            }
             let answer = try await run(name, arguments)
             return ToolResult(text: answer.string ?? answer.text())
         } catch {
@@ -63,8 +61,6 @@ public final class AgentTools {
             ? "The user has not allowed agents to use Traffic Inspector. Ask them to open its page “AI agents” and choose what is allowed."
             : "The user lets agents only look, not change anything. Ask them to choose “\(AgentAccess.full.label)” on the page “AI agents” if \(tool.name) is needed.")
     }
-
-    var render: Render { Render(hides: policy().hidesSecrets) }
 
     func engine() throws -> Engine {
         guard let e = host.engine else { throw AgentError("The engine could not start; see the app's window") }
@@ -86,15 +82,15 @@ public final class AgentTools {
         case "list_traffic": return try await listTraffic(a)
         case "summarize_traffic": return try await summarize(a)
         case "get_exchange":
-            let (e, store) = try find(a["id"], a), r = render, limit = try Self.limit(a["max_chars"], 6000, 100_000)
-            return await Task.detached { r.exchange(e, store, limit: limit) }.value
+            let (e, store) = try find(a["id"], a), limit = try Self.limit(a["max_chars"], 6000, 100_000)
+            return await Task.detached { Render.exchange(e, store, limit: limit) }.value
         case "get_body": return try await getBody(a)
         case "compare_exchanges": return try await compare(a)
         case "wait_for_traffic": return try await waitForTraffic(a)
         case "annotate_traffic":
             let ids = try find(all: a["ids"], .null).map(\.id)
             let comment = a["comment"]?.string, flagged = a["flagged"]?.bool
-            host.annotateLive(ids) { e in
+            try host.annotateLive(ids) { e in
                 if let comment { e.comment = comment.isEmpty ? nil : comment }
                 if let flagged { e.flagged = flagged }
             }
@@ -173,6 +169,8 @@ public final class AgentTools {
         default: fits = v.string != nil
         }
         guard fits else { throw AgentError("\(what) must be of the type \(type), not \(v.text().prefix(60))") }
+        // In lists too: ports given as texts would be left out, and none means all of them.
+        if let item = schema["items"], item["type"] != "object" { for x in v.array ?? [] { try check(x, item, what + " (each)") } }
         if let allowed = schema["enum"]?.array, !allowed.contains(v) { throw AgentError("\(what) is one of \(allowed.compactMap(\.string).joined(separator: ", "))") }
     }
 
@@ -190,14 +188,24 @@ public final class AgentTools {
         }
         let url = try sessionURL(name)
         if isCurrent(url), let store = host.liveStore { return (store, host.liveExchanges()) }
-        if let hit = opened.first(where: { $0.url == url }) { return (hit.store, hit.exchanges) }
+        // The user may have flagged or deleted something in its window since.
+        let stamp = Self.stamp(url)
+        if let hit = opened.first(where: { $0.url == url }) { if hit.stamp == stamp { return (hit.store, hit.exchanges) }; forget(url) }
         guard !SessionArchive.isEncrypted(url) else { throw AgentError("This session has a password. Ask the user to open it in the app (Sessions → Open…); a readable copy then shows in the list.") }
         // Opening for writing would make tables in whatever file this is: first see that it is a session.
         let store = try SessionStore(url: url, readOnly: true)
         let all = try store.exchanges()
-        opened.append((url, store, all))
+        opened.append((url, stamp, store, all))
         if opened.count > 3 { opened.removeFirst() }
         return (store, all)
+    }
+
+    /// Tells whether a session's file was written to. The one beside it that opening it for reading leaves behind is empty.
+    private static func stamp(_ url: URL) -> [String] {
+        ["", "-wal"].compactMap { suffix in
+            guard let a = try? FileManager.default.attributesOfItem(atPath: url.path + suffix), let size = a[.size] as? Int, size > 0 else { return nil }
+            return "\(size) \((a[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
+        }
     }
 
     func sessionURL(_ name: String) throws -> URL {
@@ -253,6 +261,12 @@ public final class AgentTools {
         }
         for name in a["remove_headers"]?.array ?? [] { headers.remove(name.string ?? "") }
         for (name, v) in (a["set_headers"]?.object ?? [:]).sorted(by: { $0.key < $1.key }) { headers.set(name, v.string ?? v.text()) }
+    }
+
+    /// Anything else would write into the first line of the request, or leave it broken.
+    nonisolated static func method(_ text: String) throws -> String {
+        guard text.wholeMatch(of: /[A-Za-z0-9!#$%&'*+.^_`|~-]+/) != nil else { throw AgentError("Not a method: \(text)") }
+        return text.uppercased()
     }
 
     static func setURL(_ text: String, _ r: inout EditableRequest) throws {

@@ -69,6 +69,12 @@ public enum FilterField: String, Codable, CaseIterable, Sendable {
     }
     /// Needs the stored bodies, not just the exchange.
     public var needsBody: Bool { [.formField, .json, .body, .requestBody, .responseBody, .fileContent].contains(self) }
+    /// Worked out from the bodies once an exchange has ended; while it is under way, when a filter asks.
+    var isLearned: Bool { [.fileName, .fileType, .fileHash, .finding, .format, .operation, .chain].contains(self) }
+    /// Whether a rule or breakpoint for `side` can find anything in it. The answer is not known at the request, and flags are set later.
+    public func isKnown(at side: Side) -> Bool {
+        self != .flagged && (side == .response || ![.status, .responseHeader, .responseBody, .responseSize, .duration].contains(self))
+    }
     /// Known when the connection opens: usable for connection-wide decisions.
     public var isConnectionLevel: Bool { [.app, .pid, .device, .host, .port, .scheme].contains(self) }
 }
@@ -139,6 +145,14 @@ public final class FilterSubject {
     private lazy var responseBody = load(.response)
     /// For plain words in a search: whether the full-text index has the word in this exchange.
     public var fullText: ((String) -> Bool)?
+    /// Under way: what is learned at the end must be worked out here.
+    fileprivate var isLive = false
+    fileprivate lazy var learned: Exchange = {
+        guard isLive else { return exchange }
+        var e = exchange
+        for a in AnalyzerRegistry.analyzers { a.analyze(&e, request: requestBody, response: responseBody) }
+        return e
+    }()
 
     public init(_ exchange: Exchange, body: @escaping (Side) -> Data = { _ in Data() }) {
         self.exchange = exchange
@@ -149,6 +163,7 @@ public final class FilterSubject {
     /// A message on its way: no index has it yet, so plain words are looked up in all of it.
     public static func live(_ exchange: Exchange, body: @escaping (Side) -> Data) -> FilterSubject {
         let s = FilterSubject(exchange, body: body)
+        s.isLive = true
         s.fullText = { [unowned s] word in SearchText.isAnywhere(word, in: exchange, request: s.body(.request), response: s.body(.response)) }
         return s
     }
@@ -160,6 +175,7 @@ public enum FilterEvaluator {
     public static func matches(_ node: FilterNode, message: Data, _ side: Side, of e: Exchange) -> Bool {
         func holds(_ data: Data) -> Bool {
             let s = FilterSubject(e) { $0 == side ? data : Data() }
+            s.isLive = true
             s.fullText = { word in
                 Encoded.contains(word, in: data) || !word.utf8.allSatisfy { $0 < 0x80 } && String(decoding: data, as: UTF8.self).range(of: word, options: .caseInsensitive) != nil
             }
@@ -169,20 +185,19 @@ public enum FilterEvaluator {
     }
     /// False when no message of this connection can make the filter hold.
     public static func mayMatchMessages(_ node: FilterNode, of e: Exchange) -> Bool {
-        node.needsBody || node.conditions.contains { $0.field == .text } && early(node, e) != false
+        node.conditions.contains { $0.field.needsBody || $0.field == .text } && early(node, e) != false
     }
 
-    /// `open`: the same exchange with its secrets, when `subject` has none. Asked only whether a field is there.
-    public static func matches(_ node: FilterNode, _ subject: FilterSubject, open: FilterSubject? = nil) -> Bool {
+    public static func matches(_ node: FilterNode, _ subject: FilterSubject) -> Bool {
         switch node {
-        case .all(let nodes): return nodes.allSatisfy { matches($0, subject, open: open) }
-        case .any(let nodes): return nodes.isEmpty || nodes.contains { matches($0, subject, open: open) }
-        case .not(let inner): return !matches(inner, subject, open: open)
-        case .condition(let c): return evaluate(c, c.op == .exists ? open ?? subject : subject) != c.negated
+        case .all(let nodes): return nodes.allSatisfy { matches($0, subject) }
+        case .any(let nodes): return nodes.isEmpty || nodes.contains { matches($0, subject) }
+        case .not(let inner): return !matches(inner, subject)
+        case .condition(let c): return evaluate(c, subject) != c.negated
         }
     }
 
-    /// What can be said before the bodies are there; nil when a plain word may still turn up in one.
+    /// What can be said before the bodies are there; nil when it depends on what is in one, or on its size.
     public static func early(_ node: FilterNode, _ e: Exchange) -> Bool? {
         switch node {
         case .all(let nodes):
@@ -193,6 +208,7 @@ public enum FilterEvaluator {
             return all.isEmpty || all.contains(true) ? true : all.contains(nil) ? nil : false
         case .not(let inner): return early(inner, e).map { !$0 }
         case .condition(let c):
+            if c.field.needsBody || c.field.isLearned || [.size, .requestSize, .responseSize].contains(c.field) { return nil }
             let holds = evaluate(c, live(e))
             return holds || c.field != .text || c.op != .contains ? holds != c.negated : nil
         }
@@ -208,6 +224,10 @@ public enum FilterEvaluator {
         }
         if c.field.isNumeric, c.op == .equals || c.op == .contains, let wanted = number(c.value) {
             return values.contains { number($0) == wanted }
+        }
+        // As in the search bar: 4xx is every status that begins with 4.
+        if c.field == .status, c.op == .equals || c.op == .contains, c.value.count == 3, c.value.lowercased().hasSuffix("xx") {
+            return values.contains { $0.first == c.value.first }
         }
         // A domain also stands for its subdomains, and `*.example.com` reads the same.
         if c.field == .host, c.op == .equals { return values.contains { HostPattern.matches($0, c.value) } }
@@ -230,7 +250,7 @@ public enum FilterEvaluator {
     }
 
     private static func values(_ c: FilterCondition, _ s: FilterSubject) -> [String] {
-        let e = s.exchange
+        let e = c.field.isLearned ? s.learned : s.exchange
         func named(_ fields: [Header]) -> [String] {
             c.key.isEmpty ? fields.map { "\($0.name): \($0.value)" } : fields.all(c.key)
         }
@@ -253,11 +273,12 @@ public enum FilterEvaluator {
         case .scheme: return [e.scheme]
         case .interception: return [e.interception.rawValue, e.interception.label]
         case .contentType: return [e.request.contentType, e.response.contentType].compactMap { $0 }
-        case .size: return [String(e.request.bodySize + e.response.bodySize)]
+        case .size: return [String(e.request.bodySize.capped(plus: e.response.bodySize))]
         case .requestSize: return [String(e.request.bodySize)]
         case .responseSize: return [String(e.response.bodySize)]
-        case .duration: return int(e.milliseconds)
-        case .time: return [String(Int(-e.startedAt.timeIntervalSinceNow))]
+        // Of an answer on its way: how long it took until now.
+        case .duration: return int(e.milliseconds ?? (s.isLive && e.status != nil ? Exchange.milliseconds(-e.startedAt.timeIntervalSinceNow) : nil))
+        case .time: return [String(Exchange.milliseconds(-e.startedAt.timeIntervalSinceNow) / 1000)]
         case .direction: return [e.isOutgoing ? "out" : "in"]
         case .header: return named(e.request.headers + e.response.headers)
         case .requestHeader: return named(e.request.headers)
@@ -352,7 +373,8 @@ public enum Cookies {
             + e.response.headers.all("Set-Cookie").compactMap { $0.split(separator: ";").first.flatMap { pair($0) } }
     }
     private static func pair(_ s: Substring) -> Header? {
-        let kv = s.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+        // `sid=` is a cookie too: that is how servers clear one.
+        let kv = s.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
         return kv.count == 2 ? Header(kv[0], kv[1]) : nil
     }
 }
@@ -387,12 +409,13 @@ public enum JSONPath {
 
     /// A key as it is written in a path. Nil for an empty one, which paths cannot name.
     public static func escape(_ key: String) -> String? {
-        key.isEmpty ? nil : key.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: ".", with: "\\.").replacingOccurrences(of: "*", with: "\\*")
+        key.isEmpty ? nil : key.replacingOccurrences(of: "\\", with: "\\\\", options: .literal).replacingOccurrences(of: ".", with: "\\.", options: .literal).replacingOccurrences(of: "*", with: "\\*", options: .literal)
     }
 
     /// Every value found at `key`: a path, or a key at any depth.
     public static func values(_ data: Data, key: String) -> [String] {
-        guard let first = data.first(where: { ![0x20, 0x09, 0x0A, 0x0D].contains($0) }), first == 0x7B || first == 0x5B, let root = try? JSONSerialization.jsonObject(with: data) else { return [] }
+        // A byte order mark may come first, and UTF-16 has zeros.
+        guard let first = data.first(where: { ![0x20, 0x09, 0x0A, 0x0D, 0xEF, 0xBB, 0xBF, 0xFF, 0xFE, 0].contains($0) }), first == 0x7B || first == 0x5B, let root = JSONValue.objects(data) else { return [] }
         if key.isEmpty { return leaves(root) }
         var found: [Any] = [], out: [String] = []
         collect(root, steps(key)[...], &found)
@@ -405,9 +428,11 @@ public enum JSONPath {
     /// one with asterisks changes only what is there. Everything else stays byte for byte: read and written again, 19.99 would become
     /// 19.989999999999998, and a server that checks a signature would refuse the body.
     public static func set(_ data: Data, path: String, to text: String) -> Data? {
-        guard isSettable(path), (try? JSONSerialization.jsonObject(with: data)) != nil, String(data: data, encoding: .utf8) != nil else { return nil }
-        var value = Data(text.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
-        if (try? JSONSerialization.jsonObject(with: value, options: .fragmentsAllowed)) == nil {
+        // UTF-16 without a byte order mark passes for UTF-8 with zeros; the new value would not fit in.
+        guard isSettable(path), JSONValue.objects(data) != nil, !data.contains(0), String(data: data, encoding: .utf8) != nil else { return nil }
+        // A byte order mark is allowed only at the start of a document.
+        var value = Data(text.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}"))).utf8)
+        if JSONValue.objects(value, .fragmentsAllowed) == nil {
             guard let quoted = try? JSONSerialization.data(withJSONObject: text, options: [.fragmentsAllowed, .withoutEscapingSlashes]) else { return nil }
             value = quoted
         }
@@ -426,9 +451,43 @@ public enum JSONPath {
         return edits.isEmpty ? nil : out + bytes[at...]
     }
 
+    /// Indented, with sorted keys. Numbers stay as they are written: read and written again, 59.99 would become 59.990000000000002 and
+    /// 1.0 would become 1. Nil when it is not JSON in UTF-8.
+    static func pretty(_ data: Data) -> String? {
+        guard JSONValue.objects(data, .fragmentsAllowed) != nil, !data.contains(0), String(data: data, encoding: .utf8) != nil else { return nil }
+        var scanner = Scanner(bytes: [UInt8](data)), out = ""
+        guard let root = scanner.node() else { return nil }
+        write(root, scanner, "\n", &out)
+        return out
+    }
+
+    private static func write(_ n: Node, _ s: Scanner, _ line: String, _ out: inout String) {
+        func string(_ r: Range<Int>) {
+            let raw = s.bytes[r]
+            // Without the escapes that only make it hard to read.
+            if raw.contains(0x5C), let d = try? JSONSerialization.data(withJSONObject: s.text(r), options: [.fragmentsAllowed, .withoutEscapingSlashes]) { out += String(decoding: d, as: UTF8.self) }
+            else { out += String(decoding: raw, as: UTF8.self) }
+        }
+        let first = s.bytes[n.range.lowerBound], inner = line + "  "
+        if first == 0x22 { return string(n.range) }
+        guard first == 0x7B || first == 0x5B else { return out += String(decoding: s.bytes[n.range], as: UTF8.self) }
+        out += n.isObject ? "{" : "["
+        for (i, m) in n.members.sorted(by: { $0.key < $1.key }).enumerated() {
+            out += (i > 0 ? "," : "") + inner
+            string(m.name)
+            out += " : "
+            write(m.node, s, inner, &out)
+        }
+        for (i, item) in n.items.enumerated() {
+            out += (i > 0 ? "," : "") + inner
+            write(item, s, inner, &out)
+        }
+        out += (n.members.isEmpty && n.items.isEmpty ? "" : line) + (n.isObject ? "}" : "]")
+    }
+
     /// A value and where it stands.
     private struct Node {
-        var range: Range<Int>, members: [(key: String, node: Node)] = [], items: [Node] = [], isObject = false
+        var range: Range<Int>, members: [(key: String, name: Range<Int>, node: Node)] = [], items: [Node] = [], isObject = false
     }
 
     /// Finds the places of values in text that is known to be JSON.
@@ -443,6 +502,12 @@ public enum JSONPath {
             while i < bytes.count, bytes[i] != 0x22 { i += bytes[i] == 0x5C ? 2 : 1 }
             i = min(i + 1, bytes.count)
             return start..<i
+        }
+        /// What the string in quotes at `r` says.
+        func text(_ r: Range<Int>) -> String {
+            // Nearly all have no escapes, and a parser for each would be slow.
+            if !bytes[r].contains(0x5C) { return String(decoding: bytes[r].dropFirst().dropLast(), as: UTF8.self) }
+            return (try? JSONSerialization.jsonObject(with: Data(bytes[r]), options: .fragmentsAllowed)) as? String ?? ""
         }
         mutating func node() -> Node? {
             if i == 0, bytes.starts(with: [0xEF, 0xBB, 0xBF]) { i = 3 }
@@ -459,17 +524,17 @@ public enum JSONPath {
                     guard i < bytes.count else { return nil }
                     if bytes[i] == 0x7D || bytes[i] == 0x5D { i += 1; break }
                     if bytes[i] == 0x2C { i += 1; continue }
-                    var key = ""
+                    var key = "", name = i..<i
                     if n.isObject {
                         guard bytes[i] == 0x22 else { return nil }
                         let r = string()
-                        key = (try? JSONSerialization.jsonObject(with: Data(bytes[r]), options: .fragmentsAllowed)) as? String ?? ""
+                        (key, name) = (text(r), r)
                         skip()
                         guard i < bytes.count, bytes[i] == 0x3A else { return nil }
                         i += 1
                     }
                     guard let child = node() else { return nil }
-                    if n.isObject { n.members.append((key, child)) } else { n.items.append(child) }
+                    if n.isObject { n.members.append((key, name, child)) } else { n.items.append(child) }
                 }
                 n.range = start..<i
                 return n
@@ -515,10 +580,12 @@ public enum JSONPath {
     }
 
     private static func leaves(_ node: Any) -> [String] {
-        if let dict = node as? [String: Any] { return dict.values.flatMap(leaves) }
+        if let dict = node as? [String: Any] { return dict.keys.sorted().flatMap { leaves(dict[$0]!) } }
         if let list = node as? [Any] { return list.flatMap(leaves) }
         // As numbers, `true` and `false` would be 1 and 0.
         if let n = node as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() { return [n.boolValue ? "true" : "false"] }
+        // An NSNumber describes itself with 15 digits: 0.30000000000000004 would read 0.3.
+        if let n = node as? NSNumber, !(n is NSDecimalNumber), n.doubleValue != n.doubleValue.rounded() { return ["\(n.doubleValue)"] }
         return node is NSNull ? [] : ["\(node)"]
     }
 
@@ -560,7 +627,7 @@ public enum FilterQuery {
         var out: [String] = [], current = "", quoted = false
         for c in text {
             if c == "\"" { quoted.toggle(); continue }
-            if c == " ", !quoted { if !current.isEmpty { out.append(current) }; current = "" } else { current.append(c) }
+            if c.isWhitespace, !quoted { if !current.isEmpty { out.append(current) }; current = "" } else { current.append(c) }
         }
         return current.isEmpty ? out : out + [current]
     }
@@ -578,8 +645,8 @@ public enum FilterQuery {
                 if value.isEmpty || value == "*" { op = .exists }
                 else if value.hasPrefix(">=") { op = .greater; value.removeFirst(2) }
                 else if value.hasPrefix("<=") { op = .less; value.removeFirst(2) }
-                else if value.hasPrefix(">") { op = .greater; value.removeFirst() }
-                else if value.hasPrefix("<") { op = .less; value.removeFirst() }
+                else if value.hasPrefix(">") { op = .greater; value = beside(value.dropFirst(), 1, field) }
+                else if value.hasPrefix("<") { op = .less; value = beside(value.dropFirst(), -1, field) }
                 else if value.hasPrefix("=") { op = .equals; value.removeFirst() }
                 else if value.count > 2, value.hasPrefix("/"), value.hasSuffix("/"), field != .path { op = .matches; value = String(value.dropFirst().dropLast()) }
                 else if field == .status, value.lowercased().hasSuffix("xx"), value.count == 3 { op = .matches; value = "^\(value.first!)" }
@@ -587,6 +654,12 @@ public enum FilterQuery {
             }
         }
         return token.isEmpty ? nil : FilterCondition(.text, .contains, token, negated: negated)
+    }
+
+    /// The operators are ≥ and ≤. The numeric fields are whole numbers, so more than 400 is at least 401.
+    private static func beside(_ limit: Substring, _ step: Double, _ field: FilterField) -> String {
+        guard field.isNumeric, let n = FilterEvaluator.number(String(limit)), abs(n) < 1e15 else { return String(limit) }
+        return String(Int((step > 0 ? n.rounded(.down) : n.rounded(.up)) + step))
     }
 }
 

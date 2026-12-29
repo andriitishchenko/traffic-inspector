@@ -16,6 +16,8 @@ public struct EncodedValue: Sendable, Identifiable {
 public enum Encoded {
     private static let deepest = 4
     private static let mostUnpacked = 16 << 20
+    /// What one search may unpack in all: a page of 4 MB can hold hundreds of pieces of 16 MB each.
+    private final class Room { var left = 64 << 20 }
 
     // MARK: Looking for a word
 
@@ -23,30 +25,32 @@ public enum Encoded {
     static func contains(_ word: String, in data: Data) -> Bool {
         let wanted = word.utf8.map(lower)
         guard !wanted.isEmpty else { return true }
-        return contains(wanted, word, data, 0)
+        return contains(wanted, word, data, 0, Room())
     }
 
-    private static func contains(_ wanted: [UInt8], _ word: String, _ data: Data, _ depth: Int) -> Bool {
+    private static func contains(_ wanted: [UInt8], _ word: String, _ data: Data, _ depth: Int, _ room: Room) -> Bool {
         if holds(data, wanted) { return true }
         guard depth < deepest else { return false }
         // In a picture or an archive a percent sign means nothing.
-        if isText(TextDecoding.start(of: data, 4096)), let plain = unescaped(data), contains(wanted, word, plain, depth + 1) { return true }
-        if let (_, inner) = unpacked(data), contains(wanted, word, inner, depth + 1) { return true }
+        if isText(TextDecoding.start(of: data, 4096)), let plain = unescaped(data), contains(wanted, word, plain, depth + 1, room) { return true }
+        if let (_, inner) = unpacked(data, room), contains(wanted, word, inner, depth + 1, room) { return true }
         let type = FileInspector.detectType(data)
         if type == "application/pdf" || type.contains("openxmlformats") {
             return FileInspector.text(data, type: type)?.range(of: word, options: .caseInsensitive) != nil
         }
-        if type == "application/zip" { return FileInspector.unzipped(data).contains { contains(wanted, word, $0, depth + 1) } }
+        if type == "application/zip" { return FileInspector.unzipped(data).contains { contains(wanted, word, $0, depth + 1, room) } }
         return runs(data, atLeast: (wanted.count * 4 + 2) / 3) { run in
-            if let d = hex(run.characters), contains(wanted, word, d, depth + 1) { return true }
-            // A path or a prefix glued to it shifts the start. Long ones stand alone.
-            for shift in 0..<(run.characters.count > 1 << 16 ? 1 : 4) {
-                guard let d = base64(run.characters.dropFirst(shift)) else { continue }
-                if holds(d, wanted) { return true }
-                if let inner = unpacked(d)?.data ?? (shift == 0 ? rawInflated(d) : nil), contains(wanted, word, inner, depth + 1) { return true }
-                if isPlausible(d), contains(wanted, word, d, depth + 1) { return true }
+            run.readings.contains { letters in
+                if let d = hex(letters), contains(wanted, word, d, depth + 1, room) { return true }
+                // A path or a prefix glued to it shifts the start. Long ones stand alone.
+                for shift in 0..<(letters.count > 1 << 16 ? 1 : 4) {
+                    guard let d = base64(letters.dropFirst(shift)) else { continue }
+                    if holds(d, wanted) { return true }
+                    if let inner = unpacked(d, room)?.data ?? (shift == 0 ? rawInflated(d, room) : nil), contains(wanted, word, inner, depth + 1, room) { return true }
+                    if isPlausible(d), contains(wanted, word, d, depth + 1, room) { return true }
+                }
+                return false
             }
-            return false
         }
     }
 
@@ -72,6 +76,7 @@ public enum Encoded {
     public static func find(in e: Exchange, request: Data, response: Data) -> [EncodedValue] { find(in: e, request: request, response: response, title: nil) }
     private static func find(in e: Exchange, request: Data, response: Data, title only: String?) -> [EncodedValue] {
         var found: [EncodedValue] = [], seen: Set<Data> = []
+        let room = Room()
         let bodies = (isReadable(request) ? request : Data(), isReadable(response) ? response : Data())
         let tokens = only != nil ? [] : Set(WebToken.find(in: e, request: bodies.0, response: bodies.1).flatMap { $0.raw.split(separator: ".").map { Data($0.utf8) } })
 
@@ -84,9 +89,12 @@ public enum Encoded {
         func look(_ d: Data, _ place: String, _ outer: [String] = []) {
             _ = runs(d, atLeast: 16) { run in
                 guard !tokens.contains(Data(run.characters)) else { return false }
-                guard let (steps, inner) = decoded(run.characters) else { return false }
-                let name = WebToken.field(before: Substring(String(decoding: d.prefix(run.start).suffix(200), as: UTF8.self)))
-                add(inner, name.map { "\(place)\(place.hasSuffix("→") ? "" : ":") \($0)" } ?? place, outer + steps)
+                for (n, letters) in run.readings.enumerated() {
+                    guard letters.count >= 16, let (steps, inner) = decoded(letters, room) else { continue }
+                    let name = n == 2 ? nil : WebToken.field(before: Substring(String(decoding: d.prefix(run.start).suffix(200), as: UTF8.self)))
+                    add(inner, name.map { "\(place)\(place.hasSuffix("→") ? "" : ":") \($0)" } ?? place, outer + steps)
+                    if n == 0 { break }
+                }
                 return found.count >= 100
             }
         }
@@ -98,7 +106,7 @@ public enum Encoded {
             let body = side == .request ? request : response
             guard !body.isEmpty, !e.proto.isMail else { continue }
             let type = m.contentType?.lowercased() ?? ""
-            if let (step, inner) = unpacked(body) { add(inner, bodyTitle, [step]) }
+            if let (step, inner) = unpacked(body, room) { add(inner, bodyTitle, [step]) }
             else if type.contains("x-www-form-urlencoded") {
                 for f in FormData.urlEncoded(String(decoding: body.prefix(limit), as: UTF8.self)) { look(Data(f.value.utf8), "\(bodyTitle): \(f.name)") }
             } else if isReadable(body) { look(Data(body.prefix(limit)), bodyTitle) }
@@ -113,17 +121,17 @@ public enum Encoded {
     private static let limit = 4 << 20
 
     /// The readable content of one run of letters, or nil when it is only a word, a number or a random key.
-    private static func decoded(_ run: [UInt8]) -> (steps: [String], data: Data)? {
+    private static func decoded(_ run: ArraySlice<UInt8>, _ room: Room) -> (steps: [String], data: Data)? {
         func open(_ d: Data?, _ step: String) -> ([String], Data)? {
             guard let d, d.count >= 6 else { return nil }
-            if let (inner, plain) = unpacked(d) { return ([step, inner], plain) }
+            if let (inner, plain) = unpacked(d, room) { return ([step, inner], plain) }
             if isPlausible(d) { return ([step], d) }
-            return rawInflated(d).map { ([step, "deflate"], $0) }
+            return rawInflated(d, room).map { ([step, "deflate"], $0) }
         }
         if let h = open(hex(run), "hex") { return h }
-        if let b = open(base64(run[...]), "base64") { return b }
+        if let b = open(base64(run), "base64") { return b }
         // Behind a path: /files/eyJ…
-        for i in run.indices.filter({ run[$0] == 0x2F }).prefix(8) where run.count - i > 16 {
+        for i in run.indices.filter({ run[$0] == 0x2F }).prefix(8) where run.endIndex - i > 16 {
             if let b = open(base64(run[(i + 1)...]), "base64") { return b }
         }
         return nil
@@ -154,24 +162,26 @@ public enum Encoded {
         return !type.hasPrefix("text/") && !["application/octet-stream", "application/json", "application/xml", "application/gzip"].contains(type)
     }
 
-    private static func unpacked(_ d: Data) -> (step: String, data: Data)? {
-        guard d.count > 8 else { return nil }
+    private static func unpacked(_ d: Data, _ room: Room) -> (step: String, data: Data)? {
+        guard d.count > 8, room.left > 0 else { return nil }
         let a = d[d.startIndex], b = d[d.startIndex + 1]
         let step: String
         if a == 0x1F, b == 0x8B { step = "gzip" } else if a == 0x78, (Int(a) << 8 | Int(b)) % 31 == 0 { step = "deflate" } else { return nil }
-        let out = ContentCoding.decode(d, encoding: step, limit: mostUnpacked)
+        let out = ContentCoding.decode(d, encoding: step, limit: min(mostUnpacked, room.left))
+        room.left -= out.count
         return out.isEmpty || out == d ? nil : (step == "gzip" ? "gzip" : "zlib", out)
     }
     /// Without a header, as SAML has it: nothing says so but that text comes out.
-    private static func rawInflated(_ d: Data) -> Data? {
+    private static func rawInflated(_ d: Data, _ room: Room) -> Data? {
         // Shorter ones are mostly keys. Block type 3 does not exist.
-        guard (48...(1 << 16)).contains(d.count), let first = d.first, first & 6 != 6, !isText(d) else { return nil }
-        let out = ContentCoding.decode(d, encoding: "deflate", limit: mostUnpacked)
+        guard room.left > 0, (48...(1 << 16)).contains(d.count), let first = d.first, first & 6 != 6, !isText(d) else { return nil }
+        let out = ContentCoding.decode(d, encoding: "deflate", limit: min(mostUnpacked, room.left))
+        if out != d { room.left -= out.count }
         return out.count >= 16 && out != d && isText(out) ? out : nil
     }
 
-    private static func hex(_ run: [UInt8]) -> Data? {
-        let digits = run.starts(with: [0x30, 0x78]) ? run.dropFirst(2) : run[...]
+    private static func hex(_ run: ArraySlice<UInt8>) -> Data? {
+        let digits = run.starts(with: [0x30, 0x78]) ? run.dropFirst(2) : run
         guard digits.count >= 2, digits.count % 2 == 0 else { return nil }
         var out = Data(capacity: digits.count / 2), high: UInt8?
         for c in digits {
@@ -209,7 +219,13 @@ public enum Encoded {
         return out
     }
 
-    private struct Run { var start: Int; var characters: [UInt8] }
+    private struct Run {
+        var start: Int, characters: [UInt8]
+        /// Where the last of several lines begins; 0 when there is one.
+        var last = 0
+        /// All of it; and when the last line is shorter, also without that line, which may be only the next word of the text, and that line alone.
+        var readings: [ArraySlice<UInt8>] { last == 0 || characters.count > 1 << 16 ? [characters[...]] : [characters[...], characters[..<last], characters[last...]] }
+    }
     /// Every unbroken row of base64 letters, until `body` says true. Lines of an even length, as in mail and PEM, count as one row;
     /// so do letters written as `\/` in JSON.
     private static func runs(_ data: Data, atLeast least: Int, _ body: (Run) -> Bool) -> Bool {
@@ -218,7 +234,7 @@ public enum Encoded {
                 var i = 0
                 while i < b.count {
                     guard t[Int(b[i])] != 255 else { i += 1; continue }
-                    var run = Run(start: i, characters: []), piece = i, line = 0
+                    var run = Run(start: i, characters: []), piece = i, line = 0, first = 0
                     scan: while true {
                         while i < b.count, t[Int(b[i])] != 255 { i += 1 }
                         run.characters.append(contentsOf: b[piece..<i])
@@ -226,11 +242,20 @@ public enum Encoded {
                         guard i < b.count else { break }
                         if b[i] == 0x5C, i + 1 < b.count, b[i + 1] == 0x2F { i += 1; piece = i; continue }
                         // The end of a line: real, or written as \n in JSON.
-                        guard line >= 60 else { break }
+                        if first == 0 { first = line }
+                        guard line >= 60, line == first else { break }
                         var j = i
                         if b[j] == 0x0D { j += 1 } else if b[j] == 0x5C, j + 3 < b.count, b[j + 1] == 0x72 { j += 2 }
                         if j < b.count, b[j] == 0x0A { j += 1 } else if j + 1 < b.count, b[j] == 0x5C, b[j + 1] == 0x6E { j += 2 } else { break }
                         guard j < b.count, t[Int(b[j])] != 255 else { break scan }
+                        // A longer line is no part of the row.
+                        var end = j, letters = 0
+                        while end < b.count, letters <= first {
+                            if t[Int(b[end])] != 255 { letters += 1 } else if b[end] != 0x5C || end + 1 >= b.count || b[end + 1] != 0x2F { break }
+                            end += 1
+                        }
+                        guard letters <= first else { break scan }
+                        run.last = run.characters.count
                         (i, piece, line) = (j, j, 0)
                     }
                     if run.characters.count >= least, body(run) { return true }

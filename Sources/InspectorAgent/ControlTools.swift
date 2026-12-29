@@ -19,12 +19,12 @@ extension AgentTools {
         var o: [String: JSONValue] = [
             "capturing": .bool(host.isCapturing), "recording": .bool(host.isRecording), "way": .string(host.way.rawValue), "profile": .string(p.name),
             "certificate_trusted": .bool(trusted), "system_extension": .string(host.extensionState), "interventions": .bool(host.interventions), "held": .int(held),
-            "exchanges": .int(all.count), "failures": .int(all.filter(\.isFailure).count), "secrets_hidden": .bool(render.hides), "agent_files": .string(InspectorPaths.agentFiles.path),
+            "exchanges": .int(all.count), "failures": .int(all.filter(\.isFailure).count), "agent_files": .string(InspectorPaths.agentFiles.path),
         ]
         o["scope"] = ["mode": .string(p.scope.mode.rawValue), "apps": .array(p.scope.apps.filter(\.enabled).map { .string($0.name) })]
         o["permissions"] = .object(Dictionary(uniqueKeysWithValues: AppPermission.allCases.map { ($0.rawValue, .string(host.permission($0).rawValue)) }))
         if host.isCapturing { o["proxy_port"] = .int(engine.port) }
-        if p.conditions.enabled { o["bad_network"] = .string(p.conditions.name) }
+        if p.conditions.enabled { o["bad_network"] = .string(p.conditions.label) }
         if host.kernelLoss { o["kernel_packet_loss"] = true }
         if let s = host.liveStore { o["session"] = .string(s.url.deletingPathExtension().lastPathComponent) }
         if let last = all.last { o["last_id"] = .string(Render.id(last.id)) }
@@ -35,6 +35,7 @@ extension AgentTools {
     func capture(_ a: JSONValue) async throws -> JSONValue {
         switch a["action"]?.string {
         case "start":
+            let before = (way: host.way, on: host.isCapturing)
             if let w = a["way"]?.string {
                 guard let way = CaptureWay(rawValue: w) else { throw AgentError("way is one of \(CaptureWay.allCases.map(\.rawValue).joined(separator: ", "))") }
                 if way != host.way {
@@ -42,7 +43,13 @@ extension AgentTools {
                     host.way = way
                 }
             }
-            if !host.isCapturing { try await host.setCapture(true) }
+            if !host.isCapturing {
+                do { try await host.setCapture(true) } catch {
+                    // The new way does not work: go on with the one that did.
+                    if host.way != before.way { host.way = before.way; if before.on { try? await host.setCapture(true) } }
+                    throw error
+                }
+            }
         case "stop": try await host.setCapture(false)
         case "all_off":
             host.interventions = false
@@ -66,7 +73,7 @@ extension AgentTools {
         let shown = word.isEmpty ? list.filter { $0.bundleID != nil } : list
         var o: [String: JSONValue] = ["apps": .array(shown.prefix(200).map { s in
             .object(["name": .string(s.name), "bundle_id": s.bundleID.map { .string($0) }, "pid": s.pid.map { .int(Int($0)) }, "path": s.path.map { .string(ProcessLookup.outermostApp($0) ?? $0) },
-                     "captured": .bool(scope.decide(source: s, host: scope.includeHosts.first ?? "example.com", port: scope.ports.first ?? 443) == .inspect)].compactMapValues { $0 })
+                     "captured": .bool(scope.covers(s))].compactMapValues { $0 })
         })]
         if shown.count < list.count { o["others"] = .string("\(list.count - shown.count) processes without an app; use search") }
         return .object(o)
@@ -76,6 +83,16 @@ extension AgentTools {
         var notes: [String] = [], added: [AppRule] = []
         // Looking an app up takes a moment. Only then is the list read, so that calls side by side do not undo each other.
         for item in a["add"]?.array ?? [] {
+            // Hosts or ports that are not understood would let in the whole app.
+            for (key, v) in item.object ?? [:] where v != .null {
+                let fits: Bool
+                switch key {
+                case "hosts": fits = v.array?.allSatisfy { $0.string != nil } ?? false
+                case "ports": fits = v.array?.allSatisfy { $0.int != nil } ?? false
+                default: fits = ["app", "path", "bundle_id", "name", "pid"].contains(key)
+                }
+                guard fits else { throw AgentError("An entry of add takes app or pid, hosts (a list of texts) and ports (a list of numbers), not \(key): \(v.text().prefix(60))") }
+            }
             var (rule, runs) = try await resolve(item)
             rule.hosts = item["hosts"]?.array?.compactMap(\.string) ?? []
             rule.ports = item["ports"]?.array?.compactMap(\.int) ?? []
@@ -243,9 +260,8 @@ extension AgentTools {
     // MARK: Rules and breakpoints
 
     private func json(_ r: Rule) -> JSONValue {
-        let hides = render.hides
-        return ["id": .string(r.id.uuidString), "name": .string(r.name), "enabled": .bool(r.enabled), "side": .string(r.side.rawValue), "filter": FilterCoding.encode(r.filter),
-                "actions": .array(r.actions.map { ActionCoding.encode($0, hidesSecrets: hides) })]
+        ["id": .string(r.id.uuidString), "name": .string(r.name), "enabled": .bool(r.enabled), "side": .string(r.side.rawValue), "filter": FilterCoding.encode(r.filter),
+                "actions": .array(r.actions.map { ActionCoding.encode($0) })]
     }
     private func json(_ b: Breakpoint) -> JSONValue {
         ["id": .string(b.id.uuidString), "name": .string(b.name), "enabled": .bool(b.enabled), "filter": FilterCoding.encode(b.filter), "on_request": .bool(b.onRequest), "on_response": .bool(b.onResponse), "once": .bool(b.once)]
@@ -288,6 +304,7 @@ extension AgentTools {
 
     /// Actions that the other side ignores would make a rule that silently does nothing.
     private static func check(_ r: Rule) throws {
+        try check(r.filter, [r.side])
         for a in r.actions {
             switch a {
             case .setMethod, .redirect, .replaceInURL, .setQuery: if r.side == .response { throw AgentError("“\(a.label)” works only on requests: side request") }
@@ -295,6 +312,12 @@ extension AgentTools {
             default: break
             }
         }
+    }
+
+    /// A condition on what is not known yet would never match.
+    private static func check(_ filter: FilterNode, _ sides: [Side]) throws {
+        guard let c = filter.conditions.first(where: { c in !sides.contains { c.field.isKnown(at: $0) } }) else { return }
+        throw AgentError(c.field == .flagged ? "Flags are set after the traffic has passed: a rule or breakpoint cannot ask for them" : "“\(c.field.rawValue)” is not known at the request: use it for the response")
     }
 
     func saveBreakpoint(_ a: JSONValue) async throws -> JSONValue {
@@ -312,6 +335,7 @@ extension AgentTools {
         if let v = a["on_response"]?.bool { b.onResponse = v }
         if let v = a["once"]?.bool { b.once = v }
         guard b.onRequest || b.onResponse else { throw AgentError("Either on_request or on_response must be true") }
+        try Self.check(b.filter, (b.onRequest ? [.request] : []) + (b.onResponse ? [.response] : []))
         if let old { list[old] = b } else { list.append(b) }
         host.profile.breakpoints = list
         try await host.settle()
@@ -319,14 +343,14 @@ extension AgentTools {
     }
 
     func listHeld(_ a: JSONValue) async throws -> JSONValue {
-        let engine = try engine(), r = render, limit = try Self.limit(a["max_chars"], 6000, 100_000)
+        let engine = try engine(), limit = try Self.limit(a["max_chars"], 6000, 100_000)
         let end = Date().addingTimeInterval(Double(min(50, max(0, a["wait_seconds"]?.int ?? 0))))
         while engine.breakpoints.paused.isEmpty, Date() < end, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(200)) }
         let held = engine.breakpoints.paused.map { m -> JSONValue in
             let headers = m.request?.headers ?? m.response?.headers ?? [], body = m.request?.body ?? m.response?.body ?? m.message ?? Data()
-            let part = Render.cut(r.bodyText(m.exchange, m.side, body, type: headers.first("Content-Type")), limit)
+            let part = Render.cut(Render.bodyText(m.exchange, m.side, body, type: headers.first("Content-Type")), limit)
             return .object(["id": .string(m.id.uuidString), "side": .string(m.side.rawValue), "kind": m.message != nil ? "WebSocket message" : nil, "breakpoint": .string(m.breakpoint), "app": .string(m.exchange.source.name), "method": .string(m.exchange.method),
-                            "url": .string(r.url(m.exchange.url)), "status": m.response.map { .int($0.status) }, "headers": r.headers(headers), "body": body.isEmpty ? nil : .string(part.text),
+                            "url": .string(m.exchange.url), "status": m.response.map { .int($0.status) }, "headers": Render.headers(headers), "body": body.isEmpty ? nil : .string(part.text),
                             "body_cut": part.more ? true : nil, "seconds_left": m.isKept ? nil : .int(max(0, Int(m.deadline.timeIntervalSinceNow))), "note": m.isKept ? "The user is editing it: leave it to them." : nil].compactMapValues { $0 })
         }
         return .object(["held": .array(held), "hint": held.isEmpty ? offHint.map { .string($0) } : nil].compactMapValues { $0 })
@@ -361,16 +385,10 @@ extension AgentTools {
                 engine.breakpoints.decide(m.id, .message(body))
             } else if var r = m.request {
                 guard a["status"] == nil else { throw AgentError("This is a request: to answer it here use decision answer") }
-                var note: String?
-                if let u = a["url"]?.string {
-                    let old = (r.scheme, r.host, r.port)
-                    try Self.setURL(u, &r)
-                    note = leaveOutSecrets(&r, recordedFor: old)
-                }
-                if let v = a["method"]?.string { r.method = v.uppercased() }
+                if let u = a["url"]?.string { try Self.setURL(u, &r) }
+                if let v = a["method"]?.string { r.method = try Self.method(v) }
                 try Self.edit(&r.headers, &r.body, a)
                 engine.breakpoints.decide(m.id, .resume(r, nil))
-                if let note { return .string("Done. " + note) }
             } else if var r = m.response {
                 guard a["url"] == nil, a["method"] == nil else { throw AgentError("This is a response: it has a status, headers and a body") }
                 if let s = a["status"]?.int {
@@ -450,7 +468,7 @@ extension AgentTools {
         switch a["action"]?.string {
         case "list":
             return .array(SessionLibrary.list().map { u in
-                ["name": .string(u.deletingPathExtension().lastPathComponent), "bytes": .int((try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? Int) ?? 0), "current": .bool(isCurrent(u))]
+                ["name": .string(u.deletingPathExtension().lastPathComponent), "bytes": .int((try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? Int) ?? 0), "current": .bool(isCurrent(u)), "recording": .bool(SessionLibrary.isInUse(u))]
             })
         case "new":
             try host.startSession()
@@ -467,7 +485,7 @@ extension AgentTools {
             let url = try sessionURL(name)
             guard !isCurrent(url) else { throw AgentError("This is the current session: begin a new one first") }
             forget(url)
-            SessionLibrary.delete(url)
+            try SessionLibrary.remove(url)
             return "Deleted"
         case "import_har":
             guard let path = a["path"]?.string else { throw AgentError("import_har needs a path") }
@@ -476,6 +494,11 @@ extension AgentTools {
             return ["session": .string(made.deletingPathExtension().lastPathComponent), "exchanges": .int(count)]
         case "use_profile":
             guard !name.isEmpty, var p = try session(["session": .string(name)]).0.profile() else { throw AgentError("Name a session that has settings") }
+            // A session's file may come from anywhere, so its rules may read no more than an agent's own.
+            let known = ActionCoding.files(of: host.profile.rules + host.profiles.flatMap(\.rules))
+            if let file = ActionCoding.files(of: p.rules).sorted().first(where: { (try? ActionCoding.checked($0, known)) == nil }) {
+                throw AgentError("A rule of this session reads the file \(file). Only the user can take over such settings: in the window of the session, with “Use Its Profile”.")
+            }
             let opens = p.warnings(comparedTo: host.profile)
             p.id = UUID()
             p.name += " (from session)"

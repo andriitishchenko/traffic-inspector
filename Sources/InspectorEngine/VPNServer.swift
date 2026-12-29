@@ -120,8 +120,10 @@ final class VPNServer: @unchecked Sendable {
         // Answers can only be to our farewell.
         guard !header.isResponse, let session = sessions[header.responder], let a = session.associations.first(where: { $0.own == header.responder }), a.theirs == header.initiator else { return }
         if let last = a.last, last.id == header.id {
-            // Sent again, because our answer was lost. Only the same device could make it, so the answer goes where it went.
-            return transmit(last.reply, session.address, session.channel)
+            // Sent again, because our answer was lost, perhaps with the way to it: it goes to where the question came from (RFC 7296, 2.11).
+            // Anybody could have copied the question, so the device's packets still go where they went.
+            if (try? a.keys.open(header, m)) != nil { transmit(last.reply, from, channel) }
+            return
         }
         guard header.id == a.expected, let payloads = try? a.keys.open(header, m) else { return }
         heard(session, from, channel)

@@ -13,6 +13,11 @@ public struct EditableRequest: Codable, Hashable, Sendable {
         self.method = method; self.scheme = scheme; self.host = host; self.port = port
         self.target = target; self.headers = headers; self.body = body
     }
+
+    /// What names the server in a Host header: brackets around an IPv6 address, and the port unless it is the usual one.
+    public static func authority(scheme: String, host: String, port: Int) -> String {
+        (host.contains(":") ? "[\(host)]" : host) + (port == (scheme == "https" ? 443 : 80) ? "" : ":\(port)")
+    }
 }
 
 public struct EditableResponse: Codable, Hashable, Sendable {
@@ -58,6 +63,14 @@ public enum RuleAction: Codable, Hashable, Sendable {
         case .setJSON, .replaceInBody, .setBody, .setBodyFromFile: return true
         case .respond, .respondWithFile: return side == .response
         case .setMethod, .redirect, .replaceInURL, .setQuery, .setHeader, .removeHeader, .setCookie, .setStatus, .block, .delay: return false
+        }
+    }
+
+    /// The message goes no further than this.
+    public var endsMessage: Bool {
+        switch self {
+        case .respond, .respondWithFile, .block: return true
+        default: return false
         }
     }
 
@@ -133,7 +146,7 @@ public enum RequestOutcome: Sendable { case forward(EditableRequest), respond(Ed
 public enum ResponseOutcome: Sendable { case forward(EditableResponse), block(BlockKind), clientLeft }
 
 /// Applies rule actions to messages. Pure: no networking; the only side effects are reading a rule's file and delays,
-/// which are returned to the caller, as are the JSON fields that a message does not have.
+/// which are returned to the caller, as are the JSON fields that a message does not have and files that are not there.
 public enum RuleEngine {
     /// What an action can do to one message of an open connection.
     public static func worksOnMessages(_ a: RuleAction) -> Bool {
@@ -143,15 +156,30 @@ public enum RuleEngine {
         }
     }
 
+    /// Still being typed in, with the rule in force already: sent without a name, a header or a host would break every request.
+    private static func isUnfinished(_ a: RuleAction) -> Bool {
+        switch a {
+        case .setMethod(let s), .redirect(let s, _), .setQuery(let s, _), .setHeader(let s, _), .setCookie(let s, _): return s.trimmingCharacters(in: .whitespaces).isEmpty
+        // The first digits of a status.
+        case .setStatus(let s), .respond(let s, _, _), .respondWithFile(_, let s): return !(100...999).contains(s)
+        default: return false
+        }
+    }
+
+    /// An hour at most: numbers of any size can be typed, and the sum has to stay one.
+    private static func add(_ ms: Int, to delay: inout Int) { delay = min(3_600_000, delay + min(3_600_000, max(0, ms))) }
+
     public static func apply(_ actions: [RuleAction], to request: EditableRequest) -> (RequestOutcome, delay: Int, missing: [String]) {
         var r = request, delay = 0, missing: [String] = []
-        for action in actions {
+        for action in actions where !isUnfinished(action) {
             switch action {
             case .setMethod(let m): r.method = m
-            case let .redirect(host, port):
+            case let .redirect(written, port):
+                // An IPv6 address may be written as in a URL.
+                let host = written.trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
                 r.host = host
                 if let port { r.port = port }
-                r.headers.set("Host", port.map { "\(host):\($0)" } ?? host)
+                r.headers.set("Host", EditableRequest.authority(scheme: r.scheme, host: host, port: r.port))
             case let .replaceInURL(find, with, regex): r.target = replace(r.target, find, with, regex)
             case let .setQuery(name, value): r.target = setQuery(r.target, name, value)
             case let .setCookie(name, value): setCookie(&r.headers, name, value)
@@ -164,7 +192,7 @@ public enum RuleEngine {
                 }
                 return (.respond(EditableResponse(status: status, headers: [Header("Content-Type", FileInspector.type(of: data, at: path))], body: data)), delay, missing)
             case .block(let kind): return (.block(kind), delay, missing)
-            case .delay(let ms): delay += ms
+            case .delay(let ms): add(ms, to: &delay)
             case .setStatus: break
             default: common(action, &r.headers, &r.body, &missing)
             }
@@ -174,7 +202,7 @@ public enum RuleEngine {
 
     public static func apply(_ actions: [RuleAction], to response: EditableResponse) -> (ResponseOutcome, delay: Int, missing: [String]) {
         var r = response, delay = 0, missing: [String] = []
-        for action in actions {
+        for action in actions where !isUnfinished(action) {
             switch action {
             case .setStatus(let s): r.status = s; r.reason = ""
             case let .setCookie(name, value): r.headers.append(Header("Set-Cookie", "\(name)=\(value); Path=/"))
@@ -183,9 +211,9 @@ public enum RuleEngine {
             case let .respondWithFile(path, status):
                 if let data = FileManager.default.contents(atPath: (path as NSString).expandingTildeInPath) {
                     r = EditableResponse(status: status, headers: [Header("Content-Type", FileInspector.type(of: data, at: path))], body: data)
-                }
+                } else { missing.append("file “\(path)” to use") }
             case .block(let kind): return (.block(kind), delay, missing)
-            case .delay(let ms): delay += ms
+            case .delay(let ms): add(ms, to: &delay)
             case .setMethod, .redirect, .replaceInURL, .setQuery: break
             default: common(action, &r.headers, &r.body, &missing)
             }
@@ -197,14 +225,15 @@ public enum RuleEngine {
         switch action {
         case let .setHeader(name, value): headers.set(name, value)
         case let .removeHeader(name): headers.remove(name)
-        case let .setJSON(path, value): if let next = JSONPath.set(body, path: path, to: value) { body = next } else { missing.append(path) }
+        case let .setJSON(path, value): if let next = JSONPath.set(body, path: path, to: value) { body = next } else { missing.append("JSON field “\(path)”") }
         case let .replaceInBody(find, with, regex):
             guard !find.isEmpty else { return }
-            if let text = String(data: body, encoding: .utf8) { body = Data(replace(text, find, with, regex).utf8) }
+            // Reading the text drops a byte order mark, which has to stay.
+            if let text = String(data: body, encoding: .utf8) { body = (body.starts(with: [0xEF, 0xBB, 0xBF]) ? body.prefix(3) : Data()) + Data(replace(text, find, with, regex).utf8) }
             else if !regex { body = replaceBytes(body, Data(find.utf8), Data(with.utf8)) }
         case .setBody(let text): body = Data(text.utf8)
         case .setBodyFromFile(let path):
-            if let data = FileManager.default.contents(atPath: (path as NSString).expandingTildeInPath) { body = data }
+            if let data = FileManager.default.contents(atPath: (path as NSString).expandingTildeInPath) { body = data } else { missing.append("file “\(path)” to use") }
         // Done by the callers. No `default`, so that a new action is not passed over in silence.
         case .setMethod, .redirect, .replaceInURL, .setQuery, .setCookie, .setStatus, .respond, .respondWithFile, .block, .delay: break
         }
@@ -273,6 +302,12 @@ public struct NetworkConditions: Codable, Hashable, Sendable {
     public var offline = false
     public var dnsFailure = false
     public init() {}
+
+    /// What is in force, for whoever wonders: the name stays that of the last preset when the numbers are changed, or "Off".
+    public var label: String {
+        if let p = Self.presets.first(where: { p in var c = self; (c.name, c.enabled, c.scope) = (p.name, p.enabled, p.scope); return c == p }) { return p.name }
+        return name == "Off" || Self.presets.contains { $0.name == name } ? "Custom" : name
+    }
 
     public static let presets: [NetworkConditions] = {
         func make(_ name: String, _ edit: (inout NetworkConditions) -> Void) -> NetworkConditions {

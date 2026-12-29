@@ -6,7 +6,9 @@ public final class Recorder: Sendable {
     private struct State {
         var store: SessionStore?, recording = true
         /// Shown as going on. They are finished even while recording is paused, or they would stay so for good.
-        var open: Set<UUID> = []
+        var open: [UUID: Exchange] = [:]
+        /// Those with messages in the file of this session.
+        var withMessages: Set<UUID> = []
         /// Bytes of bodies handed over and not stored yet.
         var waiting = 0
         var onExchange: (@Sendable (Exchange) -> Void)?, onError: (@Sendable (String) -> Void)?
@@ -37,7 +39,7 @@ public final class Recorder: Sendable {
 
     func update(_ e: Exchange) {
         let shows = state.withLock {
-            if $0.recording { $0.open.insert(e.id) }
+            if $0.recording || $0.open[e.id] != nil { $0.open[e.id] = e }
             return $0.recording
         }
         if shows { onExchange?(e) }
@@ -45,16 +47,18 @@ public final class Recorder: Sendable {
 
     func finish(_ exchange: Exchange, request: Data = Data(), response: Data = Data(), editedRequest: Data? = nil, editedResponse: Data? = nil) {
         let size = request.count + response.count + (editedRequest?.count ?? 0) + (editedResponse?.count ?? 0)
-        let (kept, fits) = state.withLock { s -> (SessionStore?, Bool) in
-            let wasOpen = s.open.remove(exchange.id) != nil
-            guard s.recording || wasOpen, let store = s.store else { return (nil, false) }
+        let (isKept, fits) = state.withLock { s -> (Bool, Bool) in
+            guard s.recording || s.open[exchange.id] != nil, s.store != nil else { s.open[exchange.id] = nil; return (false, false) }
             // One larger than the limit is taken when it is alone.
-            guard size == 0 || s.waiting == 0 || s.waiting + size <= mostWaiting else { return (store, false) }
+            guard size == 0 || s.waiting == 0 || s.waiting + size <= mostWaiting else { return (true, false) }
             s.waiting += size
-            return (store, true)
+            return (true, true)
         }
-        guard let store = kept else { return }
+        guard isKept else { return }
         queue.async { [self] in
+            // The session of now: another one may have begun since, and the list shows this in that one.
+            let store = state.withLock { s in s.open[exchange.id] = nil; s.withMessages.remove(exchange.id); return s.store }
+            guard let store else { return state.withLock { if fits { $0.waiting -= size } } }
             var e = exchange
             if e.endedAt == nil { e.endedAt = Date() }
             do {
@@ -73,12 +77,41 @@ public final class Recorder: Sendable {
     }
 
     func frame(_ f: Frame, of id: UUID) {
-        guard let store = state.withLock({ $0.recording ? $0.store : nil }) else { return }
-        queue.async { try? store.saveFrame(f, of: id) }
+        guard state.withLock({ $0.recording && $0.store != nil }) else { return }
+        queue.async { [self] in try? state.withLock { s in s.withMessages.insert(id); return s.store }?.saveFrame(f, of: id) }
+    }
+
+    /// The end of the session: what is still going on is stored as far as it is known, or its messages would belong to nothing.
+    /// `shown`: as the host knows them, for the marks the user made.
+    public func close(shown: [Exchange] = []) { turn(to: nil, shown: shown) {} }
+
+    /// The end of one session and the beginning of `next`. What goes on is finished in the new one; the old one keeps it too when it has some of
+    /// its messages. `change` runs exactly between them: what the host was told before is in the old file, what it is told later in the new one.
+    @discardableResult
+    public func turn<T>(to next: SessionStore?, shown: [Exchange] = [], _ change: () -> T) -> T {
+        queue.sync {
+            let result = change()
+            let (going, withMessages, old, recording) = state.withLock { s in
+                defer { s.store = next; s.withMessages = []; if next == nil { s.open = [:] } }
+                return (Array(s.open.values), s.withMessages, s.store, s.recording)
+            }
+            let marks = Dictionary(shown.map { ($0.id, $0) }) { $1 }
+            for var e in going.sorted(by: { $0.startedAt < $1.startedAt }) {
+                if let m = marks[e.id] { (e.comment, e.flagged) = (m.comment, m.flagged) }
+                if next != nil, recording { onExchange?(e) }
+                guard let old, next == nil || withMessages.contains(e.id) else { continue }
+                e.endedAt = Date()
+                e.note = [e.note, "Still open when the session ended"].compactMap { $0 }.joined(separator: "; ")
+                try? AnalyzerRegistry.finish(&e, request: Data(), response: Data(), store: old)
+            }
+            return result
+        }
     }
 
     /// Waits until everything handed over so far is stored. The index comes later: see `SessionStore`.
     public func flush() { queue.sync {} }
+    /// The same, and nothing is stored or told to the host while `work` runs.
+    public func flush<T>(_ work: () throws -> T) rethrows -> T { try queue.sync(execute: work) }
 }
 
 /// Where a connection came from and how it is secured: the same for all its exchanges.
@@ -94,12 +127,16 @@ struct ConnectionContext: Sendable {
     var isFixed = false
     /// Where the app connected to, for when the name does not resolve.
     var address: String?
+    /// A client of the proxy asked for `host`, and then for `name` in TLS: it knows better than a lookup where that server is.
+    var asked: (name: String, host: String)?
+    /// The client would itself take a server with TLS older than 1.2.
+    var takesOldTLS = false
 }
 
 /// The connections to servers that one client connection uses. HTTP/1.1 ones serve one exchange at a time, HTTP/2 ones many.
 final class ServerPool: @unchecked Sendable {
     typealias Dial = @Sendable (_ scheme: String, _ host: String, _ port: Int, _ chosen: Bool) async throws -> (ByteStream, String?)
-    private let dial: Dial
+    private let dial: Dial, dialForUpgrade: Dial
     private let lock = NSLock()
     private var idle: [String: [HTTP1Server]] = [:]
     private var shared: [String: HTTP2Connection] = [:]
@@ -107,7 +144,8 @@ final class ServerPool: @unchecked Sendable {
     private var retired: [HTTP2Connection] = []
     private var closed = false
 
-    init(dial: @escaping Dial) { self.dial = dial }
+    /// `forUpgrade` offers the server HTTP/1.1 only: a WebSocket cannot begin on HTTP/2 connections like ours.
+    init(forUpgrade: Dial? = nil, dial: @escaping Dial) { self.dial = dial; dialForUpgrade = forUpgrade ?? dial }
     private static func key(_ scheme: String, _ host: String, _ port: Int) -> String { "\(scheme)://\(host.lowercased()):\(port)" }
 
     /// A connection made ahead, whose protocol decided what the client was offered.
@@ -118,6 +156,7 @@ final class ServerPool: @unchecked Sendable {
             lock.withLock { shared[key] = c }
         } else {
             let server = http1(stream, key)
+            server.rest()
             lock.withLock { idle[key, default: []].append(server) }
         }
     }
@@ -125,6 +164,7 @@ final class ServerPool: @unchecked Sendable {
     private func http1(_ stream: ByteStream, _ key: String) -> HTTP1Server {
         HTTP1Server(stream) { [weak self] server in
             guard let self else { return server.stream.close() }
+            server.rest()
             let keep = lock.withLock { () -> Bool in
                 guard !self.closed, self.idle[key, default: []].count < 6 else { return false }
                 self.idle[key, default: []].append(server)
@@ -134,13 +174,13 @@ final class ServerPool: @unchecked Sendable {
         }
     }
 
-    func acquire(scheme: String, host: String, port: Int, fresh: Bool = false, chosen: Bool = false) async throws -> ServerExchange {
+    func acquire(scheme: String, host: String, port: Int, fresh: Bool = false, chosen: Bool = false, upgrades: Bool = false) async throws -> ServerExchange {
         let key = Self.key(scheme, host, port)
         if !fresh {
-            if let c = lock.withLock({ shared[key] }), c.isOpen, let e = try? await c.exchange() { return e }
-            while let server = lock.withLock({ idle[key]?.popLast() }) { if server.isOpen { return server } }
+            if !upgrades, let c = lock.withLock({ shared[key] }), c.isOpen, let e = try? await c.exchange() { return e }
+            while let server = lock.withLock({ idle[key]?.popLast() }) { if await server.wake() { return server } }
         }
-        let (stream, negotiated) = try await dial(scheme, host, port, chosen)
+        let (stream, negotiated) = try await (upgrades ? dialForUpgrade : dial)(scheme, host, port, chosen)
         if negotiated == "h2" {
             let c = try await HTTP2Connection.start(on: stream)
             lock.withLock {
@@ -208,7 +248,7 @@ struct HTTPExchangeRelay: Sendable {
 
         let requestTap = Tap(limit: bodyLimit), responseTap = Tap(limit: bodyLimit)
         var editedRequest: Data?, editedResponse: Data?
-        var answered = false, unfinished: ServerExchange?
+        var answered = false, unfinished: ServerExchange?, isLeftToClient = false
         let watch = Watch()
         func record(error: Error? = nil) {
             if let error { e.error = readable(error) }
@@ -221,6 +261,8 @@ struct HTTPExchangeRelay: Sendable {
             recorder.finish(e, request: requestTap.bytes, response: responseTap.bytes, editedRequest: editedRequest, editedResponse: editedResponse)
         }
 
+        // In a gRPC call both sides may talk by turns: its end may wait for the answer.
+        let patient = proto == .http2 && Self.isLive(original.headers) ? PatientBody(body) : nil, body = patient ?? body
         do {
             var head = original
             var target = (scheme: scheme, host: host, port: port)
@@ -228,28 +270,32 @@ struct HTTPExchangeRelay: Sendable {
             if isSeen { Self.simplify(&head) }
 
             if chain.wants(e, .request) {
-                var whole = Data(), complete = true
+                var whole = Data(), complete = true, isLive = false
                 if hasBody, chain.needsBody(e, .request) {
                     if head.headers.first("Expect") != nil {
                         try await responder.interim(ResponseHead(status: 100, reason: "Continue", headers: []))
                         head.headers.remove("Expect")
                     }
-                    (whole, complete) = try await collect(body, requestTap)
+                    (whole, complete, isLive) = try await collect(body, requestTap, patient)
+                    e.request.bodySize = requestTap.total
+                    if isLive { e.note = "It did not end before the answer: rules and breakpoints saw only its head" }
                 }
                 if complete {
-                    let decoded = ContentCoding.decode(whole, encoding: head.headers.first("Content-Encoding"))
+                    // As with a live answer: only its head can be changed, or the body replaced.
+                    let decoded = isLive ? Data() : ContentCoding.decode(whole, encoding: head.headers.first("Content-Encoding"))
                     let before = EditableRequest(method: head.method, scheme: scheme, host: host, port: port, target: head.target, headers: head.headers, body: decoded)
                     switch await chain.request(before, &e, client: responder.client) {
                     case .forward(let after):
-                        if hasBody, body.ended { outgoing = .whole(whole) }
+                        if isLive { outgoing = .streamed(whole) } else if hasBody, body.ended { outgoing = .whole(whole) }
                         guard after != before else { break }
                         e.originalRequest = OriginalHead(line: "\(original.method) \(e.url)", headers: original.headers)
                         head.method = after.method
                         head.target = after.target
                         head.headers = after.headers
                         target = (after.scheme, after.host, after.port)
-                        if after.body != before.body {
+                        if after.body != before.body || !isLive && Self.isLaidBare(after.headers, before.headers, decoded, whole) {
                             head.headers.remove("Content-Encoding")
+                            head.headers.remove("Transfer-Encoding")
                             outgoing = .whole(after.body)
                             editedRequest = after.body
                         }
@@ -279,9 +325,9 @@ struct HTTPExchangeRelay: Sendable {
             }
 
             // Send, then answer. A kept connection may have been closed by the server meanwhile: then once more on a new one.
-            let authority = target.port == (target.scheme == "https" ? 443 : 80) ? target.host : "\(target.host):\(target.port)"
-            let chosen = target.host != host || target.port != port
-            var server = try await pool.acquire(scheme: target.scheme, host: target.host, port: target.port, chosen: chosen)
+            let authority = EditableRequest.authority(scheme: target.scheme, host: target.host, port: target.port)
+            let chosen = target.host != host || target.port != port, upgrades = head.headers.first("Upgrade") != nil
+            var server = try await pool.acquire(scheme: target.scheme, host: target.host, port: target.port, chosen: chosen, upgrades: upgrades)
             unfinished = server
             watch.watch(server)
             responder.whenGone { watch.gone() }
@@ -295,8 +341,10 @@ struct HTTPExchangeRelay: Sendable {
                 do {
                     switch outgoing {
                     case .whole(let data):
-                        try await current.send(head, scheme: target.scheme, authority: authority, length: data.count, hasBody: !data.isEmpty)
-                        sender = Task { if !data.isEmpty { try await current.body(data) }; try await current.end(trailers: []) }
+                        // Of a changed body they may no longer be true. HTTP/1.1 has a place for them only after chunks.
+                        let trailers = editedRequest == nil ? body.trailers : []
+                        try await current.send(head, scheme: target.scheme, authority: authority, length: trailers.isEmpty ? data.count : nil, hasBody: !data.isEmpty || !trailers.isEmpty)
+                        sender = Task { if !data.isEmpty { try await current.body(data) }; try await current.end(trailers: trailers) }
                     case .streamed(let early):
                         try await current.send(head, scheme: target.scheme, authority: authority, length: length, hasBody: hasBody)
                         sender = Task {
@@ -310,14 +358,18 @@ struct HTTPExchangeRelay: Sendable {
                             }
                             try await current.end(trailers: body.trailers)
                         }
+                        if let sender { responder.isRead(by: sender) }
                     }
                     answer = try await current.response(interim: relayInterim)
                     break
                 } catch {
                     current.cancel()
                     let replayable = if case .whole = outgoing { true } else { !hasBody }
-                    guard attempt == 1, replayable, (current as? HTTP1Server)?.used == true else { throw error }
-                    server = try await pool.acquire(scheme: target.scheme, host: target.host, port: target.port, fresh: true, chosen: chosen)
+                    let hasDied = (current as? HTTP1Server)?.mayRepeat == true
+                    // The body went by. The server may have read it, so only the client can tell whether to send it again.
+                    isLeftToClient = attempt == 1 && !replayable && hasDied
+                    guard attempt == 1, replayable, hasDied || error is HTTP2Refused else { throw error }
+                    server = try await pool.acquire(scheme: target.scheme, host: target.host, port: target.port, fresh: true, chosen: chosen, upgrades: upgrades)
                     unfinished = server
                     watch.watch(server)
                 }
@@ -333,6 +385,8 @@ struct HTTPExchangeRelay: Sendable {
             recorder.update(e)
 
             if response.status == 101, let http1 = server as? HTTP1Server {
+                // The rest of a body would be read by two at once, as a body and as what comes after.
+                guard head.headers.first("Upgrade") != nil, !hasBody || body.ended else { throw EngineError("the server switched to another protocol unasked") }
                 try await responder.head(response, length: nil, hasBody: false)
                 e.proto = .websocket
                 // Its messages can be watched while it is open.
@@ -345,14 +399,23 @@ struct HTTPExchangeRelay: Sendable {
             var length = original.method == "HEAD" || isChunked ? nil : response.headers.first("Content-Length").flatMap { Int($0) }
             var early = Data()
             if chain.wants(e, .response) {
-                var whole = Data(), complete = true
-                let live = Self.isLive(response)
-                if !live, chain.needsBody(e, .response) { (whole, complete) = try await collect(source, responseTap) }
+                var whole = Data(), complete = true, goesOn = false
+                let live = Self.isLive(response.headers)
+                if !live, chain.needsBody(e, .response) {
+                    let patient = Self.mayGoOn(response.headers) ? PatientBody(source) : nil
+                    source = patient ?? source
+                    // Nothing is written meanwhile, so nothing else would tell that the client has left.
+                    let endWatch = responder.whenLeft({ responseTap.total }) { watch.gone() }
+                    defer { endWatch() }
+                    (whole, complete, goesOn) = try await collect(source, responseTap, patient)
+                    if goesOn { e.note = [e.note, "The answer went on for more than two seconds: rules and breakpoints saw only its head"].compactMap { $0 }.joined(separator: "; ") }
+                }
+                e.request.bodySize = requestTap.total
+                e.response.bodySize = responseTap.total
                 early = whole
                 if complete {
-                    let collected = source.ended
                     let before = EditableResponse(status: response.status, reason: response.reason, headers: response.headers,
-                                                  body: ContentCoding.decode(whole, encoding: response.headers.first("Content-Encoding")))
+                                                  body: goesOn ? Data() : ContentCoding.decode(whole, encoding: response.headers.first("Content-Encoding")))
                     let sent = editedRequest ?? ContentCoding.decode(requestTap.bytes, encoding: e.wireEncoding(.request))
                     switch await chain.response(before, &e, request: sent, client: responder.client) {
                     case .forward(let after):
@@ -361,9 +424,11 @@ struct HTTPExchangeRelay: Sendable {
                             response.status = after.status
                             response.reason = after.reason
                             response.headers = after.headers
-                            // A live answer has no end to wait for: only its head can be changed.
-                            if after.body != before.body, collected {
+                            // A live answer has no end to wait for: only its head can be changed, or all of it replaced.
+                            if after.body != before.body || !goesOn && Self.isLaidBare(after.headers, before.headers, before.body, whole) {
+                                if !source.ended { server.cancel() }
                                 response.headers.remove("Content-Encoding")
+                                response.headers.remove("Transfer-Encoding")
                                 early = after.body
                                 editedResponse = after.body
                                 length = after.body.count
@@ -392,13 +457,16 @@ struct HTTPExchangeRelay: Sendable {
                 }
             }
 
-            let bodyless = Self.isBodyless(original.method, response.status), responseHasBody = !bodyless && (!early.isEmpty || !source.ended)
+            let bodyless = Self.isBodyless(original.method, response.status), responseHasBody = !bodyless && (!early.isEmpty || !source.ended || !source.trailers.isEmpty)
+            if response.status == 204 || response.status == 304 { response.headers.remove("Transfer-Encoding") }
             if response.status == 204 {
                 response.headers.remove("Content-Length")
-                response.headers.remove("Transfer-Encoding")
             } else if !bodyless, !responseHasBody, response.headers.first("Content-Length") != nil { response.headers.set("Content-Length", "0") }
             answered = true
             try await responder.head(response, length: length, hasBody: responseHasBody)
+            // Between two events nothing is written, so nothing would tell that the client has left, and the server would go on for good.
+            let endWatch = (Self.isLive(response.headers) || Self.mayGoOn(response.headers)) && !source.ended ? responder.whenLeft({ responseTap.total }) { watch.gone() } : nil
+            defer { endWatch?() }
             if !bodyless {
                 if !early.isEmpty { try await responder.body(early) }
                 while let piece = try await source.next() {
@@ -414,7 +482,10 @@ struct HTTPExchangeRelay: Sendable {
                 sender?.cancel()
                 server.finish(reusable: false)
             } else {
+                // A server that has answered may never read the rest of what was sent.
+                let limit = Task { try await Task.sleep(for: .seconds(5)); server.cancel() }
                 _ = try? await sender?.value
+                limit.cancel()
                 server.finish(reusable: true)
             }
             record()
@@ -423,15 +494,19 @@ struct HTTPExchangeRelay: Sendable {
             watch.end()
             unfinished?.cancel()
             record(error: error)
-            if answered { responder.abort() } else {
+            // It would have met the same end without us, and clients send again after that, but not after a 502.
+            if answered || isLeftToClient { responder.abort(); return .done }
+            // Nobody may be there to read it: this exchange has failed already, and is recorded.
+            do {
                 try await deliver(EditableResponse(status: 502, headers: [Header("Content-Type", "text/plain; charset=utf-8")],
                                                    body: Data("Traffic Inspector could not get an answer: \(readable(error))\n".utf8)), responder, method: original.method)
-            }
+            } catch { responder.abort() }
             return .done
         }
     }
 
-    /// Small changes that make traffic readable: no zstd (the system cannot decode it) and no compressed WebSocket messages.
+    /// Small changes that make traffic readable: no zstd (the system cannot decode it), no compressed WebSocket messages, and no turning
+    /// to HTTP/2 in the middle of a plain connection, which the server may ignore.
     /// The recorded request shows what the app sent.
     private static func simplify(_ head: inout RequestHead) {
         if let accept = head.headers.first("Accept-Encoding"), accept.lowercased().contains("zstd") {
@@ -439,23 +514,43 @@ struct HTTPExchangeRelay: Sendable {
                 .filter { !$0.lowercased().hasPrefix("zstd") }.joined(separator: ", "))
         }
         head.headers.remove("Sec-WebSocket-Extensions")
+        // Without the offer to go on in HTTP/2, which would pass unread: the server just answers.
+        if head.headers.first("Upgrade")?.lowercased().contains("h2c") == true {
+            let offer = ["upgrade", "http2-settings"]
+            let left = head.headers.all("Connection").flatMap { $0.split(separator: ",") }.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !offer.contains($0.lowercased()) }
+            (offer + ["Connection"]).forEach { head.headers.remove($0) }
+            if !left.isEmpty { head.headers.append(Header("Connection", left.joined(separator: ", "))) }
+        }
     }
 
     /// Answers that go on for as long as they like: never held back.
-    private static func isLive(_ head: ResponseHead) -> Bool {
-        let type = head.headers.first("Content-Type")?.lowercased() ?? ""
+    private static func isLive(_ headers: [Header]) -> Bool {
+        let type = headers.first("Content-Type")?.lowercased() ?? ""
         return type.hasPrefix("text/event-stream") || type.hasPrefix("application/grpc") || type.hasPrefix("multipart/x-mixed-replace")
     }
 
-    /// The whole body, or what fits in the limit and false.
-    private func collect(_ body: BodySource, _ tap: Tap) async throws -> (Data, Bool) {
+    /// One JSON value after another: a list with an end, or messages for as long as the server likes. Only waiting tells.
+    private static func mayGoOn(_ headers: [Header]) -> Bool {
+        let type = headers.first("Content-Type")?.lowercased().split(separator: ";").first?.trimmingCharacters(in: .whitespaces) ?? ""
+        return ["application/x-ndjson", "application/ndjson", "application/jsonl", "application/x-jsonlines", "application/jsonlines", "application/json-seq", "application/stream+json", "application/x-json-stream"].contains(type)
+    }
+
+    /// The bytes no longer are what the headers say, as when a rule answers with the same words but without their compression.
+    private static func isLaidBare(_ after: [Header], _ before: [Header], _ decoded: Data, _ wire: Data) -> Bool {
+        decoded != wire && after.first("Content-Encoding") != before.first("Content-Encoding")
+    }
+
+    /// The whole body, or what fits in the limit and false. `isLive`: what a patient one had after two seconds, without its end.
+    private func collect(_ body: BodySource, _ tap: Tap, _ patient: PatientBody? = nil) async throws -> (Data, complete: Bool, isLive: Bool) {
         var all = Data()
-        while let piece = try await body.next() {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while true {
+            if let patient, await !patient.isReady(by: deadline) { return (all, true, true) }
+            guard let piece = try await body.next() else { return (all, true, false) }
             tap.add(piece)
             all.append(piece)
-            if all.count > bodyLimit { return (all, false) }
+            if all.count > bodyLimit { return (all, false, false) }
         }
-        return (all, true)
     }
 
     private func deliver(_ r: EditableResponse, _ responder: Responder, method: String) async throws {
@@ -494,6 +589,8 @@ enum WebSocketRelay {
         let transcript = Transcript(recorder, of: exchange.id, limit: Transcript.forWebSocket)
         await server.stream.unread(server.reader.takeBuffered())
         var e = exchange, changed = 0
+        // Others use the same way to begin (`docker exec` does): bytes, which are not taken for frames. One side may finish before the other.
+        let name = exchange.response.headers.first("Upgrade") ?? "websocket", isWebSocket = name.lowercased().contains("websocket")
         await withTaskGroup(of: (rules: [String], changed: Int).self) { group in
             for fromClient in [true, false] {
                 group.addTask {
@@ -501,11 +598,12 @@ enum WebSocketRelay {
                     let parser = FrameParser(), sorter = MessageSorter(), side = fromClient ? Side.request : .response
                     var seen = exchange, changed = 0
                     func pass(_ data: Data) async throws {
-                        for (kind, payload) in parser.feed(data) { transcript.add(fromClient: fromClient, kind: kind, payload) }
+                        if !isWebSocket { transcript.add(fromClient: fromClient, data) } else { for (kind, payload) in parser.feed(data) { transcript.add(fromClient: fromClient, kind: kind, payload) } }
                         try await to.write(data)
                     }
                     do {
                         while let data = try await from.read() {
+                            guard isWebSocket else { try await pass(data); continue }
                             for piece in sorter.feed(data, takes: chain.wantsMessages(seen, side)) {
                                 guard case let .message(opcode, payload, raw) = piece else {
                                     if case .bytes(let raw) = piece { try await pass(raw) }
@@ -527,6 +625,7 @@ enum WebSocketRelay {
                             }
                         }
                         try await pass(sorter.rest())
+                        if !isWebSocket, fromClient, !to.isTLS { await to.finish(); return ([], 0) }
                     } catch {}
                     from.close()
                     to.close()
@@ -538,7 +637,7 @@ enum WebSocketRelay {
                 e.appliedRules += way.rules.filter { !e.appliedRules.contains($0) }
             }
         }
-        e.note = "\(transcript.total - changed) WebSocket message(s)" + (changed > 0 ? ", \(changed) changed" : "")
+        e.note = "\(transcript.total - changed) " + (isWebSocket ? "WebSocket message(s)" : "message(s) of “\(name)”") + (changed > 0 ? ", \(changed) changed" : "")
         recorder.finish(e)
     }
 

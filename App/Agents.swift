@@ -9,8 +9,8 @@ extension AppModel: AgentHost {
     var extensionState: String { extensionControl.state.label }
     var liveStore: SessionStore? { live?.store }
     func liveExchanges() -> [Exchange] { tick(); return live?.exchanges ?? [] }
-    func annotateLive(_ ids: [UUID], _ change: (inout Exchange) -> Void) { live?.annotate(ids, change) }
-    func deleteLive(_ ids: Set<UUID>) { live?.delete(ids) }
+    func annotateLive(_ ids: [UUID], _ change: (inout Exchange) -> Void) throws { try live?.annotate(ids, change) }
+    func deleteLive(_ ids: Set<UUID>) throws { try live?.delete(ids) }
     func addProfile(named name: String) { duplicateProfile(named: name) }
     func deleteProfile(_ id: UUID) { deleteProfile(Optional(id)) }
     func testRequest() async -> (Bool, String) { await selfTest() }
@@ -87,7 +87,7 @@ private enum AgentClient: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 
     static var tool: String { Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/inspector").path }
-    private static var quoted: String { "'" + tool.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+    private static var quoted: String { "'" + tool.replacingOccurrences(of: "'", with: "'\\''", options: .literal) + "'" }
     private static func json(_ key: String) -> String { (JSONValue.object([key: ["traffic-inspector": ["command": .string(tool), "args": ["mcp"]]]])).text(pretty: true) }
 
     var how: String {
@@ -126,9 +126,8 @@ struct AgentsView: View {
                 if model.agentPolicy.access == .full {
                     Text("They can start and stop capturing, choose and relaunch apps, change traffic, send requests in your name, and delete recordings. Trusting the certificate and installing the extension still need your confirmation in macOS.").font(.callout).foregroundStyle(.secondary)
                 }
-                Toggle("Hide passwords, tokens and cookies from agents", isOn: $model.agentPolicy.hidesSecrets)
-                Text("What an agent reads goes to the company behind it. Known kinds of secrets are replaced; mail, files and free text are not. An agent that can run commands on this Mac can also open the session files themselves.")
-                    .font(.callout).foregroundStyle(model.agentPolicy.hidesSecrets ? Color.secondary : .orange)
+                Text("Agents see everything decrypted, passwords and cookies too. What an agent reads goes to the company behind it. An agent that can run commands on this Mac can also open the session files themselves.")
+                    .font(.callout).foregroundStyle(.secondary)
             }
             Section("Connect") {
                 Picker("Program", selection: $client) { ForEach(AgentClient.allCases) { Text($0.rawValue).tag($0) } }

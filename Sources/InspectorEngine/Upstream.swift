@@ -32,6 +32,8 @@ final class Upstream: Sendable {
             if c.offline { throw EngineError("network is down (simulated)") }
         }
         let set = addresses["\(host):\(port)"], place = set ?? (host, port), isGuarded = !reachesThisMac && set == nil
+        // The system would say that it does not know the host.
+        guard (1...65535).contains(place.port) else { throw EngineError("\(host): there is no port \(place.port)") }
         let epoch = self.epoch
         let made = Guarded<ByteStream?>(nil)
         let channel = try await ClientBootstrap(group: group)
@@ -51,12 +53,12 @@ final class Upstream: Sendable {
         return made.value!
     }
 
-    /// Starts TLS on `stream`; returns the protocol agreed on.
-    func startTLS(_ stream: ByteStream, host: String, protocols: [String], insecure: Bool) async throws -> String? {
+    /// Starts TLS on `stream`; returns the protocol agreed on. `old`: also with a server that knows nothing newer than TLS 1.1.
+    func startTLS(_ stream: ByteStream, host: String, protocols: [String], insecure: Bool, old: Bool = false) async throws -> String? {
         let failure = Guarded<String?>(nil)
         let authority = self.authority
         do {
-            return try await stream.startTLSClient(try context(protocols), host: host) { certificates, promise in
+            return try await stream.startTLSClient(try context(protocols, old: old), host: host) { certificates, promise in
                 if insecure { return promise.succeed(.certificateVerified) }
                 let chain = certificates.compactMap { try? $0.toDERBytes() }.compactMap { SecCertificateCreateWithData(nil, Data($0) as CFData) }
                 // May fetch revocation data: not on the event loop.
@@ -83,12 +85,12 @@ final class Upstream: Sendable {
         return nil
     }
 
-    private func context(_ protocols: [String]) throws -> NIOSSLContext {
+    private func context(_ protocols: [String], old: Bool) throws -> NIOSSLContext {
         try contexts.withLock { contexts in
-            let id = protocols.joined(separator: ",")
+            let id = "\(old)|" + protocols.joined(separator: ",")
             if let hit = contexts[id] { return hit }
             var config = TLSConfiguration.makeClientConfiguration()
-            config.minimumTLSVersion = .tlsv12
+            config.minimumTLSVersion = old ? .tlsv1 : .tlsv12
             // `problem` checks the name together with the chain; a second check here would also refuse the hosts the user excepted.
             config.certificateVerification = .noHostnameVerification
             config.applicationProtocols = protocols

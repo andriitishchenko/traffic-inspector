@@ -1,6 +1,7 @@
 import Foundation
 import InspectorCore
 import NIOCore
+import NIOHTTP2
 import NIOPosix
 import NIOSSL
 import NIOTLS
@@ -20,7 +21,11 @@ func readable(_ error: Error) -> String {
     case let e as IOError: return String(cString: strerror(e.errnoCode))
     case ChannelError.connectTimeout: return "no answer in time"
     case ChannelError.ioOnClosedChannel, ChannelError.alreadyClosed, ChannelError.inputClosed, ChannelError.eof: return "the connection was closed"
-    default: return "\(error)"
+    case is NIOHTTP2Errors.StreamClosed: return "the stream was closed"
+    default:
+        // The library's own words are for its authors.
+        guard error is NIOSSLError || error is BoringSSLError else { return "\(error)" }
+        return "the TLS handshake failed" + (NIOSSLErrorText.alert(in: error).map { ": " + $0.replacingOccurrences(of: "_", with: " ") } ?? "")
     }
 }
 
@@ -69,10 +74,13 @@ public final class ByteStream: @unchecked Sendable {
     func interrupt() async { _ = try? await channel.eventLoop.submit { self.bridge.interrupt() }.get() }
     func clearInterrupt() async { _ = try? await channel.eventLoop.submit { self.bridge.interrupted = false }.get() }
 
-    /// Sees all that passes from now on, decrypted: true for what the peer sent. Set it before anything is written.
+    /// Sees all that passes from now on, decrypted, and first what nobody has read yet: true for what the peer sent. Set it before anything is written.
     func observe(_ tap: @escaping @Sendable (Bool, Data) -> Void) async {
         state.withLock { $0.written = { tap(false, $0) } }
-        _ = try? await channel.eventLoop.submit { self.bridge.onRead = { tap(true, $0) } }.get()
+        _ = try? await channel.eventLoop.submit {
+            self.bridge.queue.forEach { tap(true, $0) }
+            self.bridge.onRead = { tap(true, $0) }
+        }.get()
     }
 
     func write(_ data: Data) async throws {
@@ -102,17 +110,21 @@ public final class ByteStream: @unchecked Sendable {
     /// Whether the peer sent anything after the TLS handshake.
     func hasReceived() async -> Bool { (try? await channel.eventLoop.submit { self.bridge.received }.get()) ?? false }
 
+    /// Whether something came that nobody has read yet.
+    func hasUnread() async -> Bool { (try? await channel.eventLoop.submit { !self.bridge.queue.isEmpty }.get()) ?? false }
+
     /// Both sides can still speak: a peer that said its last word may leave the connection half open.
     var isOpen: Bool { channel.isActive && !bridge.hasEnded }
 
     /// The peer as a client. One that said its last word but still listens looks the same as one that is gone, and counts as gone.
-    var link: ClientLink {
-        ClientLink { [bridge, channel] f in
-            let end = bridge.whenEnded(f)
-            // The system tells of the end only to those who read.
-            channel.eventLoop.execute { channel.read() }
-            return end
-        }
+    var link: ClientLink { ClientLink { [self] in whenEnded($0) } }
+
+    /// Calls `f` once the peer says no more, though nobody reads. Returns what takes it back.
+    func whenEnded(_ f: @escaping @Sendable () -> Void) -> @Sendable () -> Void {
+        let end = bridge.whenEnded(f)
+        // The system tells of the end only to those who read.
+        channel.eventLoop.execute { [channel] in channel.read() }
+        return end
     }
 
     var remoteAddress: String? { channel.remoteAddress?.ipAddress }
@@ -233,7 +245,8 @@ final class StreamBridge: ChannelInboundHandler, RemovableChannelHandler, @unche
         if !queue.isEmpty { return c.resume(returning: queue.removeFirst()) }
         if let failure { return c.resume(throwing: failure) }
         if ended { return c.resume(returning: nil) }
-        precondition(waiter == nil, "one reader at a time")
+        // A mistake here, but no reason to end all other connections too.
+        guard waiter == nil else { return c.resume(throwing: EngineError("the connection is being read already")) }
         waiter = c
         if let timeout {
             timer = channel.eventLoop.scheduleTask(in: timeout) { self.resume(.failure(TimedOut())) }
@@ -346,6 +359,32 @@ final class StreamReader: @unchecked Sendable {
                 return out
             }
             searched = buffer.count
+            guard buffer.count <= limit else { throw EngineError("line or header over \(limit) bytes") }
+            guard let more = try await stream.read() else {
+                if buffer.isEmpty { return nil }
+                throw EngineError("connection closed in the middle of a message")
+            }
+            buffer.append(more)
+        }
+    }
+
+    /// The head of an HTTP message with the empty line that ends it, whether lines end with CR LF or, from simple servers, LF alone.
+    /// Empty lines before it are left out. Nil at a clean end.
+    func readHead(limit: Int) async throws -> Data? {
+        var searched = 0
+        while true {
+            if searched == 0 { buffer = Data(buffer.drop { $0 == 0x0D || $0 == 0x0A }) }
+            while let lf = buffer[(buffer.startIndex + searched)...].firstIndex(of: 0x0A) {
+                let next = buffer[(lf + 1)...].prefix(2)
+                if next.first == 0x0A || next.elementsEqual([0x0D, 0x0A]) {
+                    let end = lf + (next.first == 0x0A ? 2 : 3)
+                    defer { buffer = Data(buffer[end...]) }
+                    return Data(buffer[..<end])
+                }
+                searched = lf - buffer.startIndex
+                if next.isEmpty || next.elementsEqual([0x0D]) { break }
+                searched += 1
+            }
             guard buffer.count <= limit else { throw EngineError("line or header over \(limit) bytes") }
             guard let more = try await stream.read() else {
                 if buffer.isEmpty { return nil }

@@ -27,6 +27,9 @@ final class ExtensionControl: NSObject, OSSystemExtensionRequestDelegate {
     /// Called once, when the extension is known to be installed.
     @ObservationIgnored var onReady: (() -> Void)?
     private(set) var running = false
+    /// Called when the extension ends without being asked: switched off in System Settings, crashed or replaced.
+    @ObservationIgnored var onLost: (() -> Void)?
+    @ObservationIgnored private var wanted = false
     @ObservationIgnored private var manager: NETransparentProxyManager?
     @ObservationIgnored private var observer: NSObjectProtocol?
     @ObservationIgnored private var removal = ExtensionRemoval()
@@ -162,7 +165,11 @@ final class ExtensionControl: NSObject, OSSystemExtensionRequestDelegate {
         let m = all.first { ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == bundled } ?? NETransparentProxyManager()
         manager = m
         observer = NotificationCenter.default.addObserver(forName: .NEVPNStatusDidChange, object: m.connection, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.running = m.connection.status == .connected }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.running = m.connection.status == .connected
+                if self.wanted, [.disconnected, .invalid].contains(m.connection.status) { self.wanted = false; self.onLost?() }
+            }
         }
         return m
     }
@@ -185,7 +192,7 @@ final class ExtensionControl: NSObject, OSSystemExtensionRequestDelegate {
             try session.startTunnel(options: ["settings": data as NSData])
         }
         for _ in 0..<50 {
-            if m.connection.status == .connected { running = true; return }
+            if m.connection.status == .connected { running = true; wanted = true; return }
             try await Task.sleep(for: .milliseconds(200))
         }
         do { try await m.connection.fetchLastDisconnectError() } catch { throw ControlError("The system extension did not start: \(error.localizedDescription)") }
@@ -200,6 +207,14 @@ final class ExtensionControl: NSObject, OSSystemExtensionRequestDelegate {
     /// Returns when the extension has let go of the connections.
     func stop() async throws {
         running = false
+        wanted = false
+        // One left running by a crash of the app is found only this way.
+        if manager == nil, entitled, bundled != nil {
+            // The system may not answer, and quitting waits for this.
+            var isLoaded = false
+            Task { _ = try? await loadManager(); isLoaded = true }
+            _ = await CleanUp.wait(seconds: 3) { isLoaded }
+        }
         guard let connection = manager?.connection, ![.disconnected, .invalid].contains(connection.status) else { return }
         connection.stopVPNTunnel()
         guard await CleanUp.wait(seconds: 5, until: { [.disconnected, .invalid].contains(connection.status) }) else {

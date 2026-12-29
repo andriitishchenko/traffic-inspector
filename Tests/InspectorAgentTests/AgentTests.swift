@@ -94,6 +94,18 @@ final class AgentTests: XCTestCase {
         var quoted = FilterCondition(.path, .contains, "a\"b")
         quoted.negated = true
         XCTAssertNotNil(FilterCoding.encode(.condition(quoted)).object)
+        // Words the search bar takes, but an agent may not write as a text.
+        for word in ["localhost:8080", "AND", "(x", "a\tb"] {
+            let node = FilterNode.condition(FilterCondition(.text, .contains, word)), back = try FilterCoding.decode(FilterCoding.encode(node))
+            XCTAssertEqual(back.conditions.map(\.value), [word])
+        }
+    }
+
+    func testAKeyOfAFilterMayBeANumberAndNullIsLeftOut() throws {
+        let c = try FilterCoding.decode(["field": "json", "key": 0, "value": 5]).conditions[0]
+        XCTAssertEqual([c.key, c.value], ["0", "5"])
+        XCTAssertEqual(try FilterCoding.decode(["field": "host", "op": .null, "value": .null]).conditions[0].value, "")
+        XCTAssertThrowsError(try FilterCoding.decode(["field": "status", "op": 5, "value": 200]))
     }
 
     func testTypingErrorsInFiltersAreReported() {
@@ -112,30 +124,29 @@ final class AgentTests: XCTestCase {
             if case .setJSON = a { a = .setJSON(path: "**.health", value: "100") }
             if case .setBodyFromFile = a { a = .setBodyFromFile(path: file.path) }
             if case .respondWithFile(_, let s) = a { a = .respondWithFile(path: file.path, status: s) }
-            let shown = ActionCoding.encode(a, hidesSecrets: false)
+            let shown = ActionCoding.encode(a)
             XCTAssertEqual(try ActionCoding.decode(shown, knownFiles: [file.path]), a)
             XCTAssertTrue(ActionCoding.help.contains(try XCTUnwrap(shown["type"]?.string)))
         }
-        for path in ["**.password", "password.*", #"my\.app.password"#] {
-            XCTAssertEqual(ActionCoding.encode(.setJSON(path: path, value: "hunter22"), hidesSecrets: true)["value"], .string(Redactor.mark), path)
-        }
-        XCTAssertEqual(ActionCoding.encode(.setJSON(path: "**.health", value: "100"), hidesSecrets: true)["value"], 100)
+        XCTAssertThrowsError(try ActionCoding.decode(["type": "set_json", "path": "a"], knownFiles: []))
         // The text "5" is not the number 5.
-        for value in ["5", 5, "a", true, ["x": [1, "2"]]] as [JSONValue] {
+        for value in ["5", 5, "a", true, .null, ["x": [1, "2"]]] as [JSONValue] {
             let action = try ActionCoding.decode(["type": "set_json", "path": "id", "value": value], knownFiles: [])
-            XCTAssertEqual(ActionCoding.encode(action, hidesSecrets: false)["value"], value)
+            XCTAssertEqual(ActionCoding.encode(action).object?["value"], value)
         }
     }
 
     // MARK: Traffic put straight into the session
 
     @discardableResult
-    private func put(_ target: String = "/x", type: String? = nil, _ body: String = "", headers: [Header] = [], at: Date = Date()) throws -> Exchange {
+    private func put(_ target: String = "/x", type: String? = nil, _ body: String = "", headers: [Header] = [], at: Date = Date(), response: Data = Data(), as responseType: String? = nil) throws -> Exchange {
         var e = Exchange(flowID: UUID(), source: TrafficSource(name: "App"), proto: .http1, interception: .plaintext, scheme: "http", host: "h.test", port: 80, method: "POST", target: target)
         (e.startedAt, e.endedAt, e.status) = (at, at.addingTimeInterval(1), 200)
         e.request.headers = headers + (type.map { [Header("Content-Type", $0)] } ?? [])
         e.request.bodySize = body.utf8.count
-        try AnalyzerRegistry.finish(&e, request: Data(body.utf8), response: Data(), store: try XCTUnwrap(host.liveStore))
+        e.response.bodySize = response.count
+        e.response.headers = responseType.map { [Header("Content-Type", $0)] } ?? []
+        try AnalyzerRegistry.finish(&e, request: Data(body.utf8), response: response, store: try XCTUnwrap(host.liveStore))
         host.engine?.recorder.onExchange?(e)
         return e
     }
@@ -156,12 +167,105 @@ final class AgentTests: XCTestCase {
         XCTAssertEqual(Set(seen).count, 5)
     }
 
-    func testFiltersDoNotGiveSecretsAway() async throws {
-        try put(type: "application/json", #"{"password":"hunter2"}"#, headers: [Header("Authorization", "Bearer sesame")])
-        for f in [["field": "requestHeader", "key": "Authorization", "op": "hasPrefix", "value": "Bearer s"], ["field": "json", "key": "password", "op": "matches", "value": "^hunter[0-4]$"]] as [JSONValue] {
-            let r = try await call("list_traffic", ["filter": f])
-            XCTAssertEqual(r["matched"], 0, f.text())
+    func testASessionAnotherCopyRecordsIntoIsNotDeleted() async throws {
+        let other = try SessionStore.new(profile: Profile(name: "Other")), name = other.url.deletingPathExtension().lastPathComponent
+        let listed = try await call("sessions", ["action": "list"]).array?.first { $0["name"] == .string(name) }
+        XCTAssertEqual(listed?["recording"], true)
+        let text = await refusal("sessions", ["action": "delete", "name": .string(name)])
+        XCTAssertTrue(text.contains("recorded into"), text)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 0)], ofItemAtPath: other.url.path)
+        _ = SessionLibrary.prune(days: 1, keeping: nil)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: other.url.path))
+        other.close()
+        try await call("sessions", ["action": "delete", "name": .string(name)])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: other.url.path))
+    }
+
+    func testAChangeThatCannotBeWrittenIsReported() async throws {
+        let e = try put(), store = try XCTUnwrap(host.liveStore)
+        store.close()
+        _ = await refusal("annotate_traffic", ["ids": [id(e)], "flagged": true, "comment": "x"])
+        XCTAssertEqual(host.liveExchanges().map(\.flagged), [false])
+        _ = await refusal("delete_traffic", ["ids": [id(e)]])
+        XCTAssertEqual(host.liveExchanges().map(\.id), [e.id])
+    }
+
+    /// Seeing it all decrypted is what the app is for: in every form, in what a filter finds, and in exports.
+    func testAgentsSeePasswordsAsTheyAre() async throws {
+        let json = Data(#"{"password":"hunter2","user":"ann"}"#.utf8), message = Data([0x0A, UInt8(json.count)]) + json
+        let cases = [(json, "application/json", ["auto", "raw_text"]), (message, "application/x-protobuf", ["auto", "protobuf"]), (Data([0, 0, 0, 0, UInt8(message.count)]) + message, "application/grpc", ["auto", "protobuf"]),
+                     (Data("data: {\"password\":\ndata: \"hunter2\"}\n\n".utf8), "text/event-stream", ["auto", "events"])]
+        for (body, type, formats) in cases {
+            let e = try put("/x?token=abc12345", headers: [Header("Authorization", "Bearer sesame"), Header("Cookie", "sid=topsecret")], response: body, as: type)
+            let whole = try await call("get_exchange", ["id": id(e)]).text()
+            for part in ["hunter2", "token=abc12345", "Bearer sesame", "sid=topsecret"] { XCTAssertTrue(whole.contains(part), "\(type), \(part): \(whole)") }
+            for f in formats { let t = try await call("get_body", ["id": id(e), "format": .string(f)]).text(); XCTAssertTrue(t.contains("hunter2"), "\(type) as \(f): \(t)") }
         }
+        let found = try await call("list_traffic", ["filter": "json.password:hunter2"]), listed = try await call("list_traffic", ["filter": "cookie.sid:topsecret"])
+        XCTAssertEqual([found["matched"]?.int, listed["matched"]?.int], [1, 4])
+        for format in ["har", "jsonl"] {
+            let file = try await call("export_traffic", ["format": .string(format)]), text = try String(contentsOfFile: XCTUnwrap(file["path"]?.string), encoding: .utf8)
+            for part in ["hunter2", "Bearer sesame", "sid=topsecret"] { XCTAssertTrue(text.contains(part), "\(format), \(part)") }
+        }
+    }
+
+    func testDifferentPicturesOfOneSizeAreNotTheSame() async throws {
+        let start = Data([0x89, 0x50, 0x4E, 0x47, 13, 10, 26, 10, 0])
+        let a = try put(response: start + [1, 2], as: "image/png"), b = try put(response: start + [3, 4], as: "image/png"), c = try put(response: start + [1, 2], as: "image/png")
+        let different = try await call("compare_exchanges", ["a": id(a), "b": id(b)]), same = try await call("compare_exchanges", ["a": id(a), "b": id(c)])
+        XCTAssertTrue(different["response"]?.string?.contains("bytes of the bodies differ") ?? false, different.text())
+        XCTAssertEqual(same["response"], "same")
+    }
+
+    func testASummaryNamesTheFirstAndTheLastMoment() async throws {
+        let at = Date(timeIntervalSince1970: 1_700_000_000)
+        try put(at: at.addingTimeInterval(5))
+        // Began before, but was recorded only at its end.
+        try put(at: at)
+        let sum = try await call("summarize_traffic")
+        XCTAssertEqual([sum["from"], sum["to"]], [.string(Render.time(at)), .string(Render.time(at.addingTimeInterval(5)))])
+    }
+
+    func testOnlyAWordOfItsOwnDeletesEverything() async throws {
+        let a = try put("/a"), b = try put("/b")
+        for empty in [["filter": ""], ["filter": "", "all": false], ["filter": ["all": []]]] as [JSONValue] { _ = await refusal("delete_traffic", empty) }
+        XCTAssertEqual(host.liveExchanges().count, 2)
+        // Both together narrow it down.
+        try await call("delete_traffic", ["ids": [id(a), id(b)], "filter": "path:/b"])
+        XCTAssertEqual(host.liveExchanges().map(\.id), [a.id])
+        try await call("delete_traffic", ["filter": "", "all": true])
+        XCTAssertTrue(host.liveExchanges().isEmpty)
+    }
+
+    func testASavedSessionIsReadAgainAfterItChanged() async throws {
+        let e = try put()
+        let saved = try await call("sessions", ["action": "save", "name": "changing"]), path = try XCTUnwrap(saved["path"]), url = URL(fileURLWithPath: path.string ?? "")
+        let filter: JSONValue = ["session": path, "filter": "flagged:yes"]
+        let before = try await call("list_traffic", filter)
+        XCTAssertEqual(before["matched"], 0)
+        // The user flags it in the window of the saved session, which stays open.
+        let window = try SessionStore(url: url)
+        defer { window.close() }
+        var flagged = e
+        flagged.flagged = true
+        try window.save(flagged)
+        let after = try await call("list_traffic", filter)
+        XCTAssertEqual(after["matched"], 1)
+    }
+
+    func testWhatIsNoMethodIsRefused() async throws {
+        for bad in ["", "GET /x HTTP/1.1\r\nA: b", "GE T"] {
+            let text = await refusal("send_request", ["url": "http://127.0.0.1:1/", "method": .string(bad)])
+            XCTAssertTrue(text.contains("Not a method"), text)
+        }
+    }
+
+    func testOnlyWhatHasFilesCountsAsExportedFiles() async throws {
+        try put()
+        _ = await refusal("export_traffic", ["format": "files"])
+        try put(response: Data([0x89, 0x50, 0x4E, 0x47, 13, 10, 26, 10, 0]), as: "image/png")
+        let r = try await call("export_traffic", ["format": "files"])
+        XCTAssertEqual(r["exported"], 1)
     }
 
     func testCallsAtTheSameTimeDoNotUndoEachOther() async throws {
@@ -180,6 +284,8 @@ final class AgentTests: XCTestCase {
         let (p, q) = await (c, d)
         let paths = try [p, q].map { try XCTUnwrap(JSONValue(parsing: Data($0.text.utf8))["path"]?.string) }
         XCTAssertNotEqual(paths[0], paths[1])
+        // To the disk these are one name.
+        XCTAssertNotEqual(tools.newFile("other", "har").path.lowercased(), tools.newFile("Other", "har").path.lowercased())
     }
 
     func testArgumentsOfTheWrongKindAreRefused() async throws {
@@ -197,6 +303,81 @@ final class AgentTests: XCTestCase {
         XCTAssertEqual(r["matched"], 1)
     }
 
+    /// Hosts or ports that are not understood would let in the whole app, and arguments of another form would be none at all.
+    func testWhatWouldBeLeftOutInSilenceIsRefused() async throws {
+        let wrong: [JSONValue] = [["app": "zipinfo", "hosts": "a.test"], ["app": "zipinfo", "ports": 443], ["app": "zipinfo", "ports": ["443"]], ["app": "zipinfo", "host": ["a.test"]]]
+        for entry in wrong { _ = await refusal("choose_apps", ["mode": "selected", "add": [entry]]) }
+        XCTAssertTrue(host.profile.scope.apps.isEmpty)
+        try await call("choose_apps", ["add": [["path": "/usr/bin/zipinfo", "hosts": ["a.test"], "ports": [443]], "whoami"]])
+        XCTAssertEqual(host.profile.scope.apps.map(\.ports), [[443], []])
+        _ = await refusal("set_network", ["loss_percent": 5, "ports": ["443"]])
+        XCTAssertFalse(host.profile.conditions.enabled)
+        _ = await refusal("list_traffic", "{\"limit\": 5}")
+    }
+
+    func testAMethodCannotHoldMoreThanAMethod() async throws {
+        let bad: JSONValue = "GET /x HTTP/1.1\r\nX-In: 1\r\nX"
+        _ = await refusal("save_rule", ["filter": "", "actions": [["type": "set_method", "method": bad]]])
+        try await call("save_breakpoint", ["filter": "path:/hold"])
+        try await call("set_interventions", ["on": true])
+        let port = try await startServer(), tools = self.tools!
+        async let sending = tools.call("send_request", ["url": .string("http://127.0.0.1:\(port)/hold")], client: "t")
+        let held = try await call("list_held", ["wait_seconds": 20]), id = try XCTUnwrap(held["held"]?.array?.first?["id"])
+        _ = await refusal("resolve_held", ["id": id, "decision": "go_on", "method": bad])
+        try await call("resolve_held", ["id": id, "decision": "go_on", "method": "put"])
+        let end = try JSONValue(parsing: Data(await sending.text.utf8))
+        XCTAssertEqual(end["method"], "PUT")
+    }
+
+    /// Otherwise the Mac's proxy setting would lead to a port that is closed.
+    func testAStopDuringAStart() async throws {
+        let tools = self.tools!
+        for _ in 0..<10 {
+            async let a = tools.call("capture", ["action": "start"], client: "t")
+            async let b = tools.call("capture", ["action": "stop"], client: "t")
+            _ = await (a, b)
+            XCTAssertEqual(host.isCapturing, host.engine?.isRunning)
+        }
+    }
+
+    func testAWayThatDoesNotWorkLeavesTheOldOne() async throws {
+        try await call("capture", ["action": "start"])
+        _ = await refusal("capture", ["action": "start", "way": "transparent"])
+        XCTAssertTrue(host.isCapturing)
+        XCTAssertEqual(host.way, .manual)
+        try await call("capture", ["action": "stop"])
+    }
+
+    func testAPortThatIsTakenEndsCapturing() async throws {
+        let taken = try await startServer()
+        try await call("capture", ["action": "start"])
+        _ = await refusal("update_settings", ["settings": ["ingress": ["proxyPort": .int(taken)]]])
+        XCTAssertFalse(host.isCapturing, "nothing listens any more")
+        try await call("update_settings", ["settings": ["ingress": ["proxyPort": 0]]])
+        try await call("capture", ["action": "start"])
+        XCTAssertEqual(host.engine?.isRunning, true)
+    }
+
+    func testAnEngineStartedWithAStoredProfileHasItOnce() async throws {
+        let stored = try XCTUnwrap(ProfileStore.load().first), other = try HeadlessHost(profile: stored)
+        XCTAssertEqual(other.profiles.filter { $0.id == stored.id }.count, 1)
+        await other.shutdown()
+    }
+
+    /// Going through it would fill the small stack of a background thread and end the program.
+    func testAnswersNestedVeryDeeply() async throws {
+        func deep(_ n: Int) -> String { String(repeating: "{\"a\":", count: n) + "1" + String(repeating: "}", count: n) }
+        let token = [#"{"alg":"HS256"}"#, deep(300), "0123456789abcdef0123456789abcdef"].map { Data($0.utf8).base64EncodedString().replacingOccurrences(of: "=", with: "") }.joined(separator: ".")
+        let e = try put(headers: [Header("Authorization", "Bearer " + token)], response: Data(deep(500).utf8), as: "application/json")
+        let shown = try await call("get_exchange", ["id": id(e)])
+        XCTAssertTrue(shown["response"]?["body"]?["text"]?.string?.hasPrefix("{\"a\":") ?? false, shown.text())
+        let server = MCPServer { _, _, _ in ToolResult(text: "") }
+        let answer = await Task.detached { await server.answer(Data("{\"id\":1,\"method\":\"ping\",\"params\":\(deep(400))}".utf8)) }.value
+        XCTAssertEqual(try JSONValue(parsing: XCTUnwrap(answer))["error"]?["code"], -32700)
+        XCTAssertNoThrow(try JSONValue(parsing: Data(deep(90).utf8)))
+        XCTAssertNoThrow(try JSONValue(parsing: Data(("[\"" + String(repeating: "[\\\"", count: 500) + "\"]").utf8)), "brackets in a text are no levels")
+    }
+
     func testAnAnswerFromBytesKeepsItsType() async throws {
         try await call("save_rule", ["filter": "", "actions": [["type": "respond", "content_type": "image/svg+xml", "body_base64": "PHN2Zy8+"]]])
         guard case .respondWithFile(let path, let status)? = host.profile.rules.first?.actions.first else { return XCTFail() }
@@ -212,29 +393,18 @@ final class AgentTests: XCTestCase {
         XCTAssertTrue(text.contains("paused"), text)
     }
 
-    func testSecretsStayWithTheirServer() throws {
-        func left(_ scheme: String, _ port: Int) -> String? {
-            var r = EditableRequest(method: "GET", scheme: scheme, host: "h.test", port: port, target: "/", headers: [Header("Authorization", "Bearer x")], body: Data())
-            _ = tools.leaveOutSecrets(&r, recordedFor: ("http", "h.test", 80))
-            return r.headers.first("Authorization")
-        }
-        XCTAssertNotNil(left("http", 80))
-        XCTAssertNotNil(left("https", 443))
-        XCTAssertNil(left("http", 8080))
-    }
-
     func testBracketsAroundAnAddressOfVersionSix() throws {
         var r = EditableRequest(method: "GET", scheme: "https", host: "", port: 443, target: "/", headers: [], body: Data())
         try AgentTools.setURL("http://[::1]:8080/a", &r)
         XCTAssertEqual("\(r.host) \(r.port) \(r.target)", "::1 8080 /a")
     }
 
-    func testADifferenceFarDownIsMentioned() async throws {
+    func testADifferenceFarDownIsShown() async throws {
         let same = (0..<6000).map { "same \($0)" }.joined(separator: "\n")
         let a = try put(type: "text/plain", same + "\nAAA"), b = try put(type: "text/plain", same + "\nBBB")
         let r = await tools.call("compare_exchanges", ["a": id(a), "b": id(b)], client: "t")
         XCTAssertFalse(r.isError, r.text)
-        XCTAssertTrue(r.text.contains("differ only after line 5000"), String(r.text.suffix(300)))
+        XCTAssertTrue(r.text.contains("- AAA") && r.text.contains("+ BBB"), String(r.text.suffix(300)))
     }
 
     func testABatchOfMessages() async throws {
@@ -256,32 +426,27 @@ final class AgentTests: XCTestCase {
 
     // MARK: Modules
 
-    func testModuleRecordsAreListedReadAndExportedWithoutSecrets() async throws {
+    func testModuleRecordsAreListedReadAndExported() async throws {
         let log = host.modules.named("serial")!.log, secret = #"{"password":"hunter22"}"#
         log.add([ModuleRecord(kind: "data", source: "/dev/cu.x", title: "boot ok", direction: .incoming, data: Data("boot ok".utf8)),
-                 ModuleRecord(kind: "data", source: "/dev/cu.x", title: secret, direction: .incoming, data: Data(secret.utf8)),
-                 ModuleRecord(kind: "data", source: "/dev/cu.x", title: "wifi password: hunter22, ok", direction: .incoming, data: Data("wifi password: hunter22, ok".utf8))])
-        policy.hidesSecrets = true
+                 ModuleRecord(kind: "data", source: "/dev/cu.x", title: secret, direction: .incoming, data: Data(secret.utf8))])
         let all = await tools.call("list_records", ["module": "serial"], client: "test")
-        XCTAssertTrue(all.text.contains("boot ok"), all.text)
-        XCTAssertFalse(all.text.contains("hunter22"), all.text)
+        XCTAssertTrue(all.text.contains("boot ok") && all.text.contains("hunter22"), all.text)
         let next = await tools.call("list_records", ["module": "serial", "after_id": 1], client: "test")
         XCTAssertFalse(next.text.contains("boot ok"))
-        // Nor can they be guessed by what a filter finds.
-        for guess in ["hunter2", "-hunter2"] {
-            let found = try await call("list_records", ["module": "serial", "filter": .string(guess)])
-            XCTAssertEqual(found["matching"]?.int, guess.hasPrefix("-") ? 3 : 0, guess)
+        for (filter, count) in [("hunter2", 1), ("-hunter2", 1), ("", 2)] {
+            let found = try await call("list_records", ["module": "serial", "filter": .string(filter)])
+            XCTAssertEqual(found["matching"]?.int, count, filter)
         }
         let one = await tools.call("get_record", ["module": "serial", "id": 2], client: "test")
         XCTAssertFalse(one.isError, one.text)
-        XCTAssertFalse(one.text.contains("hunter22"), one.text)
+        XCTAssertTrue(one.text.contains("hunter22"), one.text)
         let file = await tools.call("export_records", ["module": "serial"], client: "test")
         let path = try XCTUnwrap(try JSONDecoder().decode(JSONValue.self, from: Data(file.text.utf8))["path"]?.string)
         let line = try XCTUnwrap(String(contentsOfFile: path, encoding: .utf8).split(separator: "\n").last)
-        XCTAssertFalse(line.contains("hunter22"))
         let text = try XCTUnwrap(try JSONDecoder().decode(JSONValue.self, from: Data(line.utf8))["data"]?.string)
         let bytes = try XCTUnwrap(Data(base64Encoded: text))
-        XCTAssertFalse(String(decoding: bytes, as: UTF8.self).contains("hunter22"))
+        XCTAssertEqual(String(decoding: bytes, as: UTF8.self), secret)
         let sent = await tools.call("send_to_module", ["module": "serial", "text": "x"], client: "test")
         XCTAssertTrue(sent.isError)
         try await call("clear_records", ["module": "serial"])
@@ -329,18 +494,66 @@ final class AgentTests: XCTestCase {
         XCTAssertFalse(host.isCapturing)
     }
 
-    func testCallsAreShownToTheUserWithoutTokens() async throws {
+    func testCallsAreShownToTheUser() async throws {
         var calls: [AgentTools.Call] = []
         tools.onCall = { calls.append($0) }
         let token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.abcdefghijk"
         try await call("list_traffic", ["filter": ["field": "text", "value": .string(token)]])
         _ = await refusal("get_exchange", ["id": "00000000"])
         XCTAssertEqual(calls.map(\.tool), ["list_traffic", "get_exchange"])
-        XCTAssertFalse(calls[0].arguments.contains(token))
+        XCTAssertTrue(calls[0].arguments.contains(token))
         XCTAssertNotNil(calls[1].error)
     }
 
     // MARK: Whole tasks
+
+    /// Stands in for `networksetup` with one service: the setting of this Mac stays as it is. Gives the port of its web proxy, nil when off.
+    private func fakeNetworkSetup() throws -> () -> String? {
+        let folder = Self.home.appendingPathComponent("networksetup-\(UUID().uuidString)"), tool = folder.appendingPathComponent("tool"), old = SystemProxy.tool.value
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data(#"""
+        #!/bin/sh
+        k=${1#-?et}; f="$(dirname "$0")/${k%state}"; port=0
+        [ -f "$f" ] && port=$(cat "$f")
+        case "$1" in
+        -list*) printf 'Services\nWi-Fi\n';;
+        -get*) [ $port = 0 ] && echo 'Enabled: No' || printf 'Enabled: Yes\nServer: 127.0.0.1\nPort: %s\n' $port;;
+        *state) [ "$3" = on ] || echo 0 > "$f";;
+        *) echo $4 > "$f";;
+        esac
+        """#.utf8).write(to: tool)
+        chmod(tool.path, 0o700)
+        SystemProxy.tool.value = tool.path
+        addTeardownBlock { SystemProxy.tool.value = old }
+        return { (try? String(contentsOf: folder.appendingPathComponent("webproxy"), encoding: .utf8)).map { $0.trimmingCharacters(in: .newlines) }.flatMap { $0 == "0" ? nil : $0 } }
+    }
+
+    func testTheSystemProxyNeverPointsAtAnEngineThatIsNotThere() async throws {
+        let proxy = try fakeNetworkSetup()
+        try await call("capture", ["action": "start", "way": "systemProxy"])
+        XCTAssertEqual(proxy(), host.engine.map { String($0.port) })
+        // A stop right after a start, from another call.
+        try await host.setCapture(false)
+        XCTAssertNil(proxy())
+        let host = self.host!, start = Task { try await host.setCapture(true) }
+        await Task.yield()
+        try await host.setCapture(false)
+        try await start.value
+        XCTAssertFalse(host.isCapturing)
+        XCTAssertNil(proxy())
+        // The new port belongs to another program.
+        try await host.setCapture(true)
+        let taken = try Engine()
+        var p = Profile(name: "Other")
+        p.ingress.proxyPort = 0
+        try await taken.apply(p)
+        try await taken.start()
+        host.profile.ingress.proxyPort = taken.port
+        do { try await host.settle(); XCTFail("the port is taken") } catch {}
+        XCTAssertNil(proxy())
+        XCTAssertFalse(host.isCapturing)
+        await taken.stop()
+    }
 
     func testCaptureReadChangeAndRepeat() async throws {
         let port = try await startServer(), base = "http://127.0.0.1:\(port)"
@@ -352,27 +565,18 @@ final class AgentTests: XCTestCase {
         let id = try XCTUnwrap(made["id"])
         XCTAssertEqual(made["status"], 200)
         XCTAssertEqual(made["method"], "POST")
-        // The server's echo holds the secrets once more, as text inside JSON: those a pattern cannot know. What was sent must be clean.
         let sent = try XCTUnwrap(made["request"]).text() + (made["url"]?.string ?? "")
-        for secret in ["hunter2", "sesame", "abc123"] { XCTAssertFalse(sent.contains(secret), secret) }
-        XCTAssertTrue(sent.contains(Redactor.mark))
+        for part in ["hunter2", "Bearer sesame", "token=abc123"] { XCTAssertTrue(sent.contains(part), part) }
 
-        // Repeated with a change: the hidden secrets go along to the same server.
+        // Repeated with a change.
         let again = try await call("send_request", ["from_id": id, "set_json": ["user.id": 6], "set_query": ["page": "3"]])
         let stored = try XCTUnwrap(host.liveExchanges().first { $0.id.uuidString.hasPrefix(again["id"]?.string ?? "-") })
         let echo = String(decoding: host.liveStore!.body(stored, .response), as: UTF8.self)
         for part in ["hunter2", "Bearer sesame", "token=abc123", "page=3", #"\"id\":6"#] { XCTAssertTrue(echo.contains(part), "\(part) in \(echo)") }
 
-        // But not to another one.
+        // Also to another address, whole.
         let elsewhere = try await call("send_request", ["from_id": id, "url": .string("http://localhost:\(port)/x")])
-        XCTAssertNotNil(elsewhere["note_about_secrets"])
-        let other = try XCTUnwrap(host.liveExchanges().first { $0.id.uuidString.hasPrefix(elsewhere["id"]?.string ?? "-") })
-        let leaked = String(decoding: host.liveStore!.body(other, .response), as: UTF8.self)
-        for secret in ["hunter2", "sesame"] { XCTAssertFalse(leaked.contains(secret), secret) }
-
-        // Writing the mark back would destroy the secret.
-        let text = await refusal("send_request", ["from_id": id, "set_headers": ["Authorization": .string(Redactor.mark)]])
-        XCTAssertTrue(text.contains("hidden"))
+        XCTAssertTrue(elsewhere.text().contains("Bearer sesame"), elsewhere.text())
 
         let list = try await call("list_traffic", ["filter": "path:/login method:POST", "limit": 1])
         XCTAssertEqual(list["matched"], 2)
@@ -382,27 +586,13 @@ final class AgentTests: XCTestCase {
         let sum = try await call("summarize_traffic", ["by": "status"])
         XCTAssertEqual(sum["groups"]?.array?.first?["count"], 3)
 
-        let field = try await call("get_body", ["id": id, "side": "request", "json_path": "password"])
-        XCTAssertFalse(field.text().contains("hunter2"))
-        let encoded = try await call("get_body", ["id": id, "side": "request", "format": "base64"])
-        XCTAssertFalse(String(decoding: Data(base64Encoded: encoded["text"]?.string ?? "") ?? Data(), as: UTF8.self).contains("hunter2"))
-        // Two requests that differ in a hidden password only must not be called the same.
-        let changed = try await call("send_request", ["from_id": id, "set_json": ["password": "other77"]])
-        let secretly = try await call("compare_exchanges", ["a": id, "b": changed["id"]!])
-        XCTAssertTrue(secretly["request"]?.string?.contains("secrets") ?? false, secretly.text())
-        try await call("delete_traffic", ["ids": [changed["id"]!]])
-
-        // A web token: who issued it and when it ends, but neither the token nor whose it is.
+        // A web token, read.
         func code(_ s: String) -> String { Data(s.utf8).base64EncodedString().replacingOccurrences(of: "=", with: "") }
         let jwt = code(#"{"alg":"none"}"#) + "." + code(#"{"iss":"https://id.test","email":"ann@id.test","exp":1300819380}"#) + "."
         let bearer = try await call("send_request", ["url": .string(base + "/jwt"), "set_headers": ["Authorization": .string("Bearer " + jwt)]])
-        let hidden = try await call("get_exchange", ["id": bearer["id"]!])["web_tokens"]
-        XCTAssertEqual(hidden?.array?.first?["issuer"], "https://id.test")
-        XCTAssertEqual(hidden?.array?.first?["warnings"]?.array?.count, 2)
-        XCTAssertTrue(hidden?.text().contains("email") ?? false)
-        XCTAssertFalse(hidden?.text().contains("ann@id.test") ?? true)
-        policy.hidesSecrets = false
         let open = try await call("get_exchange", ["id": bearer["id"]!])["web_tokens"]
+        XCTAssertEqual(open?.array?.first?["issuer"], "https://id.test")
+        XCTAssertEqual(open?.array?.first?["warnings"]?.array?.count, 2)
         XCTAssertEqual(open?.array?.first?["claims"]?["email"], "ann@id.test")
         try await call("delete_traffic", ["ids": [bearer["id"]!]])
 
@@ -495,7 +685,7 @@ final class AgentTests: XCTestCase {
     }
 
     func testRulesThatCannotWorkAreRefused() async throws {
-        for (side, action) in [("response", ["type": "redirect", "host": "a.com"]), ("request", ["type": "set_status", "status": 500]), ("request", ["type": "fly"]),
+        for (side, action) in [("response", ["type": "redirect", "host": "a.com"]), ("request", ["type": "redirect", "host": "a.test:80"]), ("request", ["type": "redirect", "host": "https://a.test/"]), ("request", ["type": "set_status", "status": 500]), ("request", ["type": "fly"]),
                                ("response", ["type": "set_json", "path": "items.**", "value": 1]), ("response", ["type": "set_json", "path": "", "value": 1]),
                                ("request", ["type": "set_header", "name": "X"]), ("request", ["type": "replace_in_body", "find": "(", "with": "", "regex": true])] as [(String, JSONValue)] {
             _ = await refusal("save_rule", ["side": .string(side), "filter": "", "actions": [action]])
@@ -504,6 +694,15 @@ final class AgentTests: XCTestCase {
     }
 
     /// Text in the traffic may talk an agent into sending a file of this Mac away.
+    func testAConditionThatIsNotKnownInTimeIsRefused() async throws {
+        let answer: JSONValue = [["type": "respond", "status": 503]]
+        for (tool, rest) in [("save_rule", ["filter": "status:500", "actions": answer]), ("save_rule", ["filter": "flagged:yes", "side": "response", "actions": [["type": "set_status", "status": 500]]]), ("save_breakpoint", ["filter": "status:500"])] as [(String, JSONValue)] {
+            _ = await refusal(tool, rest)
+        }
+        try await call("save_breakpoint", ["filter": "status:500", "on_response": true])
+        try await call("save_rule", ["filter": "format:GraphQL", "actions": answer])
+    }
+
     func testRulesReadOnlyTheAgentsFolder() async throws {
         let outside = Self.home.appendingPathComponent("secret.txt")
         try Data("s".utf8).write(to: outside)
@@ -517,6 +716,24 @@ final class AgentTests: XCTestCase {
         // A file the user's own rule reads may stay when an agent changes that rule.
         host.profile.rules = [Rule(name: "Mine", actions: [.respondWithFile(path: outside.path, status: 200)])]
         try await call("save_rule", ["id": .string(host.profile.rules[0].id.uuidString), "actions": [["type": "respond_with_file", "path": .string(outside.path), "status": 201]]])
+    }
+
+    func testAProfileOfASessionMayNotReadOtherFilesEither() async throws {
+        func session(_ path: String) throws -> JSONValue {
+            var p = Profile(name: "Foreign")
+            p.rules = [Rule(name: "r", actions: [.setBodyFromFile(path: path)])]
+            let s = try SessionStore.new(profile: p)
+            s.close()
+            return .string(s.url.path)
+        }
+        let before = host.profile.id
+        let text = await refusal("sessions", ["action": "use_profile", "name": try session("/etc/hosts")])
+        XCTAssertTrue(text.contains("/etc/hosts"), text)
+        XCTAssertEqual(host.profile.id, before)
+        let mine = InspectorPaths.agentFiles.appendingPathComponent("own.txt")
+        try Data("ok".utf8).write(to: mine)
+        try await call("sessions", ["action": "use_profile", "name": try session(mine.path)])
+        XCTAssertNotEqual(host.profile.id, before)
     }
 
     func testSettingsAreChangedInPartAndChecked() async throws {
@@ -546,6 +763,21 @@ final class AgentTests: XCTestCase {
             _ = await refusal("update_settings", ["settings": bad])
         }
         XCTAssertEqual(host.profile, before)
+    }
+
+    func testNullBringsAWholeGroupBackButKeepsTheApps() throws {
+        var p = Profile(name: "T")
+        p.scope.apps = [AppRule(name: "Mail", bundleID: "com.apple.mail")]
+        p.scope.ports = [1]
+        p.conditions.scope = FilterQuery.parse("host:a.com")
+        p.savedFilters = [SavedFilter(name: "s")]
+        let new = try SettingsCoding.apply(["scope": .null, "conditions": .null, "savedFilters": .null], to: p)
+        XCTAssertEqual(new.scope.apps, p.scope.apps)
+        XCTAssertEqual(new.scope.ports, [])
+        XCTAssertEqual(new.conditions, NetworkConditions())
+        XCTAssertEqual(new.savedFilters, [])
+        XCTAssertThrowsError(try SettingsCoding.apply(["scope": ["apps": .null]], to: p))
+        XCTAssertThrowsError(try SettingsCoding.apply(["savedFilters": "x"], to: p))
     }
 
     func testNetworkAndApps() async throws {
@@ -602,7 +834,7 @@ final class AgentTests: XCTestCase {
         let file = try await call("export_traffic", ["format": "curl", "name": "../../out"])
         let path = try XCTUnwrap(file["path"]?.string)
         XCTAssertTrue(path.hasPrefix(InspectorPaths.agentFiles.path + "/"), path)
-        XCTAssertFalse(try String(contentsOfFile: path, encoding: .utf8).contains("topsecret"))
+        XCTAssertTrue(try String(contentsOfFile: path, encoding: .utf8).contains("topsecret"))
         let second = try await call("export_traffic", ["format": "curl", "name": "../../out"])
         XCTAssertNotEqual(second["path"], file["path"], "nothing is overwritten")
 
@@ -627,6 +859,23 @@ final class AgentTests: XCTestCase {
         try await call("profiles", ["action": "use", "name": "Test"])
         try await call("profiles", ["action": "delete", "name": "Second"])
         XCTAssertFalse(host.profiles.contains { $0.name == "Second" })
+    }
+
+    func testANewSessionKeepsWhatIsStillOpen() async throws {
+        let recorder = try XCTUnwrap(host.engine).recorder, first = try XCTUnwrap(host.liveStore).url
+        let e = Exchange(flowID: UUID(), source: .unknown, proto: .websocket, interception: .plaintext, scheme: "http", host: "web.test", port: 80, method: "GET", target: "/ws")
+        recorder.update(e)
+        recorder.frame(Frame(id: 1, fromClient: true, kind: "text", data: Data("a".utf8)), of: e.id)
+        try await call("annotate_traffic", ["ids": [.string(e.id.uuidString)], "comment": "mine"])
+        try await call("sessions", ["action": "new"])
+        XCTAssertEqual(host.liveExchanges().map(\.id), [e.id], "it goes on in the new session")
+        let old = try SessionStore(url: first, readOnly: true)
+        defer { old.close() }
+        XCTAssertEqual(try old.exchanges().map(\.comment), ["mine"])
+        XCTAssertEqual(old.frames(e.id).count, 1)
+        recorder.finish(e)
+        recorder.flush()
+        XCTAssertEqual(try host.liveStore?.exchanges().map(\.comment), ["mine"])
     }
 
     func testWaitingForTraffic() async throws {
@@ -667,6 +916,49 @@ final class AgentTests: XCTestCase {
         XCTAssertEqual(method?["error"]?["code"], -32601)
         let broken = await server.answer(Data("{".utf8)).flatMap { try? JSONValue(parsing: $0) }
         XCTAssertEqual(broken?["error"]?["code"], -32700)
+    }
+
+    /// A long message comes in parts of 16 KB. Searched from the start with each, 12 MB took 13 seconds, and all other calls waited.
+    func testLongAndSplitLines() async throws {
+        let pipe = Pipe(), long = Data(repeating: 0x61, count: 12 << 20), start = Date()
+        let lines = MCPServer.lines(pipe.fileHandleForReading)
+        Thread.detachNewThread {
+            for part in [Data("a\nb".utf8), Data("c\n\nd\n".utf8), long, Data("\nend".utf8)] { try? pipe.fileHandleForWriting.write(contentsOf: part) }
+            try? pipe.fileHandleForWriting.close()
+        }
+        var got: [Data] = []
+        for await l in lines { got.append(l) }
+        XCTAssertEqual(got.map(\.count), [1, 2, 0, 1, long.count, 3])
+        XCTAssertEqual(got.last, Data("end".utf8))
+        XCTAssertLessThan(Date().timeIntervalSince(start), 5)
+    }
+
+    /// Set but empty, it would put the private key of the certificate into whatever folder the shell is in.
+    func testAnEmptyHomeIsNone() {
+        setenv("INSPECTOR_HOME", "", 1)
+        defer { setenv("INSPECTOR_HOME", Self.home.path, 1) }
+        XCTAssertTrue(InspectorPaths.root.path.hasSuffix("/Library/Application Support/TrafficInspector"))
+    }
+
+    /// Writing to it would end the app with SIGPIPE.
+    func testACallerThatHasLeft() async throws {
+        let url = Self.home.appendingPathComponent("c-\(UUID().uuidString.prefix(6)).sock")
+        let listener = try ControlSocket.Listener(at: url) { _, _, _ in ToolResult(text: "x") }
+        defer { listener.stop() }
+        var a = sockaddr_un()
+        a.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &a.sun_path) { $0.copyBytes(from: Array(url.path.utf8)) }
+        for _ in 0..<100 {
+            let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            XCTAssertEqual(withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }, 0)
+            let call = Data("{\"tool\":\"x\"}\0".utf8)
+            _ = call.withUnsafeBytes { write(fd, $0.baseAddress!, $0.count) }
+            close(fd)
+        }
+        let after = try await withCheckedThrowingContinuation { c in
+            Thread.detachNewThread { c.resume(with: Result { try ControlSocket.call(url, tool: "x", arguments: [:], client: "x") }) }
+        }
+        XCTAssertEqual(after?.text, "x")
     }
 
     func testSocket() async throws {
@@ -718,40 +1010,33 @@ final class AgentTests: XCTestCase {
         XCTAssertEqual(marked["matched"]?.int, 1)
     }
 
-    func testMessagesOfMQTTHideThePassword() throws {
+    func testAShortProtobufMessageIsNotTakenForText() {
+        let e = Exchange(flowID: UUID(), source: TrafficSource(name: "App"), proto: .http1, interception: .decrypted, scheme: "https", host: "x.test", port: 443, method: "GET", target: "/")
+        let body = Data([0x0A, 36]) + Data("550e8400-e29b-41d4-a716-446655440000".utf8)
+        XCTAssertEqual(Render.bodyText(e, .response, body, type: "application/x-protobuf"), "1: \"550e8400-e29b-41d4-a716-446655440000\"")
+        XCTAssertEqual(Render.bodyText(e, .response, Data("[1,\"a\"]".utf8), type: "application/json+protobuf"), "[\n  1,\n  \"a\"\n]")
+    }
+
+    func testMessagesOfMQTTShowTheLogin() throws {
         func string(_ s: String) -> Data { Data([0, UInt8(s.utf8.count)]) + Data(s.utf8) }
         let body = string("MQTT") + Data([4, 0xC2, 0, 60]) + string("phone") + string("ann") + string("hunter2")
         var e = Exchange(flowID: UUID(), source: TrafficSource(name: "A"), proto: .stream, interception: .plaintext, scheme: "mqtt", host: "h", port: 1883, method: "STREAM", target: "")
         e.api = APICall("MQTT")
         let frames = [Frame(id: 1, fromClient: true, kind: "binary", data: Data([0x10, UInt8(body.count)]) + body)]
-        XCTAssertFalse(Render(hides: true).messages(frames, of: e).contains("hunter2"))
-        XCTAssertTrue(Render(hides: true).messages(frames, of: e).contains("ann"))
-        XCTAssertTrue(Render(hides: false).messages(frames, of: e).contains("hunter2"))
+        XCTAssertTrue(Render.messages(frames, of: e).contains("ann"))
+        XCTAssertTrue(Render.messages(frames, of: e).contains("hunter2"))
     }
 
-    /// In every form an agent can ask for, and not to be guessed through a filter either.
-    func testAnFTPPasswordIsHiddenEverywhere() async throws {
+    func testAnFTPPasswordIsShown() async throws {
         let sent = Data("USER ann\r\nPASS hunter2\r\nQUIT\r\n".utf8), store = try XCTUnwrap(host.liveStore)
         var e = Exchange(flowID: UUID(), source: TrafficSource(name: "A"), proto: .stream, interception: .plaintext, scheme: "ftp", host: "ftp.test", port: 21, method: "STREAM", target: "")
         e.request.bodySize = sent.count
         try store.saveFrame(Frame(id: 1, fromClient: true, kind: "text", data: sent), of: e.id)
         try AnalyzerRegistry.finish(&e, request: sent, response: Data(), store: store)
         host.engine?.recorder.onExchange?(e)
-        func seen(_ format: String) async throws -> String { try await call("get_body", ["id": id(e), "side": "request", "format": .string(format)])["text"]?.string ?? "" }
         for format in ["auto", "raw_text", "messages"] {
-            let t = try await seen(format)
-            XCTAssertTrue(t.contains("ann") && !t.contains("hunter2"), "\(format): \(t)")
+            let t = try await call("get_body", ["id": id(e), "side": "request", "format": .string(format)]).text()
+            XCTAssertTrue(t.contains("PASS hunter2"), "\(format): \(t)")
         }
-        let hex = try await seen("hex"), base64 = try await seen("base64"), whole = try await call("get_exchange", ["id": id(e)])
-        XCTAssertFalse(hex.contains("68 75 6e 74") || hex.contains("hunt"), hex)
-        XCTAssertFalse(String(decoding: Data(base64Encoded: base64) ?? Data(), as: UTF8.self).contains("hunter2"))
-        XCTAssertFalse(whole.text().contains("hunter2"))
-        let guess = try await call("list_traffic", ["filter": "hunter"]), user = try await call("list_traffic", ["filter": "ann"])
-        XCTAssertEqual([guess["matched"]?.int, user["matched"]?.int], [0, 1])
-        let item = try XCTUnwrap(Array(ExporterRegistry.items([e], from: store, redact: true)).first)
-        XCTAssertFalse((item.request + item.frames.reduce(Data()) { $0 + $1.data }).range(of: Data("hunter2".utf8)) != nil)
-        policy.hidesSecrets = false
-        let open = try await seen("raw_text")
-        XCTAssertTrue(open.contains("hunter2"))
     }
 }

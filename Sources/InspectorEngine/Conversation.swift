@@ -1,5 +1,6 @@
 import Foundation
 import InspectorCore
+import NIOCore
 
 /// What is spoken on a connection, told from its first bytes. Only a name for the list: the bytes are recorded whatever it is.
 enum ProtocolGuess {
@@ -41,9 +42,51 @@ enum ProtocolGuess {
     static func mail(_ greeting: Data) -> MailSession.Kind? {
         let text = String(decoding: greeting.prefix(500), as: UTF8.self).uppercased()
         if text.hasPrefix("220"), text.contains("SMTP") { return .smtp }
-        if text.hasPrefix("* OK"), text.contains("IMAP") { return .imap }
-        if text.hasPrefix("+OK"), text.contains("POP") { return .pop3 }
+        // No others begin like this, and not every server says its name.
+        if text.hasPrefix("* OK ") { return .imap }
+        if text.hasPrefix("+OK") { return .pop3 }
         return nil
+    }
+
+    /// Whether the greeting says which protocol it is. "+OK" alone may be anything: then the client's first words decide.
+    static func namesMail(_ greeting: Data) -> Bool {
+        let text = String(decoding: greeting.prefix(500), as: UTF8.self).uppercased()
+        return ["SMTP", "IMAP", "POP"].contains { text.contains($0) }
+    }
+
+    /// A client of mail after such a greeting. SMTP always gives its name.
+    static func speaksMail(_ kind: MailSession.Kind, _ d: Data) -> Bool {
+        let line = String(decoding: d.prefix(200).prefix { $0 != 0x0D && $0 != 0x0A }, as: UTF8.self).uppercased(), words = line.split(separator: " ")
+        switch kind {
+        case .smtp: return false
+        case .pop3: return words.first.map { ["USER", "APOP", "CAPA", "AUTH", "STLS", "UTF8", "LANG", "NOOP", "QUIT"].contains($0) } ?? false
+        case .imap: return words.count > 1 && ["CAPABILITY", "LOGIN", "AUTHENTICATE", "STARTTLS", "ID", "ENABLE", "NAMESPACE", "NOOP", "LOGOUT"].contains(words[1])
+        }
+    }
+}
+
+/// A server that ends its side first may go on listening, and the client goes on sending. Whether it only listens or is gone cannot be told
+/// before something is written, so a client that is silent from then on is not waited for without end.
+final class LastWord: Sendable {
+    /// Tests do not want to wait that long.
+    static let patience = Guarded(TimeAmount.seconds(60))
+    private let isSaid = Guarded(false)
+
+    /// The server's end passed on to the client. False when the connection cannot be half open: TLS, or closed altogether.
+    func pass(_ server: ByteStream, to client: ByteStream) async -> Bool {
+        guard !client.isTLS, !server.isTLS, server.channel.isActive else { return false }
+        isSaid.withLock { $0 = true }
+        await client.finish()
+        // It may be read already, without a limit.
+        await client.interrupt()
+        return true
+    }
+
+    /// Throws `TimedOut` when interrupted.
+    func read(_ client: ByteStream) async throws -> Data? {
+        guard isSaid.value else { return try await client.read() }
+        let start = NIODeadline.now(), patience = Self.patience.value
+        do { return try await client.read(timeout: patience) } catch is StreamBridge.TimedOut where NIODeadline.now() - start >= patience { return nil }
     }
 }
 
@@ -119,7 +162,7 @@ final class StreamLog: @unchecked Sendable {
             shown = true
             if !fromClient, received.total == data.count { greeted = ProtocolGuess.isGreeting(data) }
             if !known, let name = fromClient ? greeted && ProtocolGuess.speaksFTP(data) ? "ftp" : ProtocolGuess.fromClient(data) : ProtocolGuess.fromServer(data, port: e.port) { e.scheme = name; known = true; changed = true }
-            if e.scheme == "ftp" { ftp.feed(data, fromClient: fromClient, address: e.remoteAddress, control: e.id) }
+            if e.scheme == "ftp" { ftp.feed(data, fromClient: fromClient, address: e.remoteAddress, host: e.host, control: e.id) }
             if changed { recorder.update(e) }
         }
     }
@@ -133,7 +176,10 @@ final class StreamLog: @unchecked Sendable {
             e.method = words[0].uppercased()
             e.target = words.count > 1 ? (words[1].hasPrefix("/") ? "" : "/") + words[1] : "/"
             e.api = APICall("FTP", command)
-        } else if e.scheme == "ftp" { e.api = APICall("FTP", "control") }
+        } else if e.scheme == "ftp" {
+            e.api = APICall("FTP", "control")
+            FTPTransfers.shared.close(e.id)
+        }
         else if e.scheme == "mqtt" { e.api = APICall("MQTT") }
         e.request.bodySize = sent.total
         e.request.truncated = sent.truncated
@@ -146,7 +192,8 @@ final class StreamLog: @unchecked Sendable {
 
 /// Passes bytes both ways until the connection ends or turns into something that is read in another way.
 final class Splice: @unchecked Sendable {
-    enum End { case closed, mail(MailSession.Kind), tls(Data), http(Data) }
+    /// `mail`: with the greeting when the client has it already.
+    enum End { case closed, mail(MailSession.Kind, greeting: Data?), tls(Data), http(Data) }
     private let client: ByteStream, server: ByteStream
     private let log: StreamLog
     /// Look for a mail server's greeting; for a TLS handshake after a plain beginning (STARTTLS and its like).
@@ -155,6 +202,9 @@ final class Splice: @unchecked Sendable {
     private let findsHTTP: Bool
     private let lock = NSLock()
     private var end: End?, clientSpoke = false, serverSpoke = false
+    /// A greeting that may be one of a mail server: the client has it, but it is not recorded yet.
+    private var greeting: (kind: MailSession.Kind, data: Data)?
+    private let last = LastWord()
 
     init(_ client: ByteStream, _ server: ByteStream, _ log: StreamLog, findsMail: Bool, findsTLS: Bool, findsHTTP: Bool) {
         self.client = client; self.server = server; self.log = log; self.findsMail = findsMail; self.findsTLS = findsTLS; self.findsHTTP = findsHTTP
@@ -166,7 +216,7 @@ final class Splice: @unchecked Sendable {
     private func next(_ s: ByteStream) async throws -> (data: Data?, atEnd: Bool) {
         while !isOver {
             do {
-                guard let d = try await s.read() else { return (nil, true) }
+                guard let d = try await s === client ? last.read(s) : s.read() else { return (nil, true) }
                 return (d, false)
             } catch is StreamBridge.TimedOut {}
         }
@@ -181,8 +231,17 @@ final class Splice: @unchecked Sendable {
         // A side that had already stopped never saw its interruption.
         await client.clearInterrupt()
         await server.clearInterrupt()
-        return lock.withLock { end } ?? .closed
+        noMail()
+        guard let end = lock.withLock({ end }) else {
+            client.close()
+            server.close()
+            return .closed
+        }
+        return end
     }
+
+    /// The greeting was not one of a mail server: it belongs to the record like all else.
+    private func noMail() { lock.withLock { if let g = greeting { greeting = nil; log.add(fromClient: false, g.data) } } }
 
     private func fromClient(_ early: Data) async {
         do {
@@ -196,15 +255,21 @@ final class Splice: @unchecked Sendable {
                 }
                 guard var d = data else { return }
                 data = nil
+                if let kind = lock.withLock({ greeting?.kind }) { d = await firstLine(d, kind) }
                 // Whoever comes first decides: a client that has spoken is not one that waits for a mail server.
                 let goesOn = lock.withLock { () -> Bool in
                     guard end == nil else { return false }
                     if findsHTTP, !clientSpoke, !serverSpoke, ConnectionHandler.looksLikeHTTP(d) { end = .http(d) }
                     clientSpoke = true
+                    if let g = greeting, ProtocolGuess.speaksMail(g.kind, d) { (end, greeting) = (.mail(g.kind, greeting: g.data), nil); return false }
                     return true
                 }
-                guard goesOn else { return await client.unread(d) }
+                guard goesOn else {
+                    await client.unread(d)
+                    return await server.interrupt()
+                }
                 if isOver { return await server.interrupt() }
+                noMail()
                 if findsTLS, ClientHello.looksLikeTLS(d) {
                     d = try await wholeHello(d)
                     if ClientHello(d) != nil {
@@ -218,6 +283,15 @@ final class Splice: @unchecked Sendable {
             // A TLS side cannot be half-closed: nothing more can come of it.
             if server.isTLS { server.close() } else { await server.finish() }
         } catch { server.close(); client.close() }
+    }
+
+    /// The client's first words after a greeting that may be one of a mail server. Some send even those in pieces, and a login that is not
+    /// taken for one would be recorded with its password.
+    private func firstLine(_ start: Data, _ kind: MailSession.Kind) async -> Data {
+        var d = start
+        while d.count < 200, !ProtocolGuess.speaksMail(kind, d), d.allSatisfy({ (0x20...0x7E).contains($0) }),
+              let more = try? await client.read(timeout: .milliseconds(500)) { d.append(more) }
+        return d
     }
 
     private func wholeHello(_ start: Data) async throws -> Data {
@@ -238,10 +312,15 @@ final class Splice: @unchecked Sendable {
                 if n.atEnd { break }
                 guard let d = n.data else { return }
                 if findsMail, !(lock.withLock { serverSpoke }), let kind = ProtocolGuess.mail(d) {
+                    let isNamed = ProtocolGuess.namesMail(d)
                     let isMail = lock.withLock { () -> Bool in
                         guard !clientSpoke, end == nil else { return false }
-                        end = .mail(kind)
+                        if isNamed { end = .mail(kind, greeting: nil) } else { (greeting, serverSpoke) = ((kind, d), true) }
                         return true
+                    }
+                    if isMail, !isNamed {
+                        try await client.write(d)
+                        continue
                     }
                     if isMail {
                         await server.unread(d)
@@ -255,34 +334,41 @@ final class Splice: @unchecked Sendable {
                     return true
                 }
                 guard goesOn else { return await server.unread(d) }
+                noMail()
                 log.add(fromClient: false, d)
                 try await client.write(d)
             }
+            // A request that comes now must not go to another server: here nobody would have answered it.
+            lock.withLock { serverSpoke = true }
+            if await last.pass(server, to: client) { return }
         } catch {}
         client.close()
         server.close()
     }
 }
 
-/// The commands and answers of a mail connection as the app sees them, decrypted. Secrets are left out, and of messages and other
-/// counted data only the size is told: the messages are exchanges of their own.
+/// The commands and answers of a mail connection as the app sees them, decrypted, logins too. Of messages only the size
+/// is told: they are exchanges of their own.
 final class MailLog: @unchecked Sendable {
-    static let hidden = "‹hidden›"
     private let kind: MailSession.Kind
     private let write: (Bool, Data) -> Void
     private let lock = NSLock()
 
     private struct Way {
         var buffer = Data()
-        /// Counted bytes still to come, and whether a dot ends what comes.
-        var counted = 0, untilDot = false, size = 0
+        /// Counted bytes still to come, whether they are short enough to be shown (a name, a password), and whether a dot ends what comes.
+        var counted = 0, shows = false, untilDot = false, size = 0
+        /// The last line of a message being sent ended with a bare LF: a dot after it ends nothing.
+        var bare = false
+        /// IMAP: the line goes on after the counted bytes; and it is one that stores a message.
+        var goesOn = false, appends = false
     }
     private var client = Way(), server = Way()
-    /// A login goes on until the server's final answer; `tag` is IMAP's name for it.
-    private var login = false, tag = ""
     private var sendsData = false
     /// POP3: for each command without an answer yet, whether a message follows it.
     private var expected: [Bool] = []
+    /// POP3: the server asked for more of a login, so the next line is no command and has no answer of its own.
+    private var goesOn = false
     /// Set by an answer: the client sends a message now; the server does.
     private var dataFollows = false, messageFollows = false
 
@@ -295,6 +381,10 @@ final class MailLog: @unchecked Sendable {
             var i = way.buffer.startIndex
             while i < way.buffer.endIndex {
                 if way.counted > 0 {
+                    if way.shows {
+                        guard way.buffer.endIndex - i >= way.counted else { break }
+                        out += String(decoding: way.buffer[i..<(i + way.counted)], as: UTF8.self)
+                    }
                     let n = min(way.counted, way.buffer.endIndex - i)
                     way.counted -= n
                     i += n
@@ -304,15 +394,25 @@ final class MailLog: @unchecked Sendable {
                 let line = way.buffer[i...newline]
                 i = newline + 1
                 if way.untilDot {
-                    if line.elementsEqual(Data(".\r\n".utf8)) || line.elementsEqual(Data(".\n".utf8)) {
+                    let ends = !way.bare && (line.elementsEqual(Data(".\r\n".utf8)) || !fromClient && line.elementsEqual(Data(".\n".utf8)))
+                    way.bare = fromClient && !line.suffix(2).elementsEqual([0x0D, 0x0A])
+                    if ends {
                         way.untilDot = false
                         out += "‹message, \(way.size) bytes›\r\n.\r\n"
                     } else { way.size += line.count }
                     continue
                 }
                 let text = String(decoding: line, as: UTF8.self).trimmingCharacters(in: .newlines)
-                out += String((fromClient ? command(text) : answer(text)).prefix(2000))
-                if kind == .imap, let n = MailSession.literal(text)?.size { way.counted = n; out += " ‹\(n) bytes›" }
+                out += String((fromClient ? command(text) : answer(text)).prefix(1 << 16))
+                if kind == .imap {
+                    if !way.goesOn { way.appends = text.split(separator: " ").dropFirst().first?.uppercased() == "APPEND" }
+                    let n = MailSession.literal(text)?.size
+                    way.goesOn = n != nil
+                    if let n {
+                        (way.counted, way.shows) = (n, n <= 1000 && fromClient && !way.appends)
+                        if !way.shows { out += " ‹\(n) bytes›" }
+                    }
+                }
                 out += "\r\n"
                 if messageFollows { messageFollows = false; way.untilDot = true; way.size = 0 }
             }
@@ -329,32 +429,22 @@ final class MailLog: @unchecked Sendable {
     }
 
     private func command(_ text: String) -> String {
-        if login { return Self.hidden }
-        let words = text.split(separator: " ", omittingEmptySubsequences: true).map(String.init), at = kind == .imap ? 1 : 0
-        let verb = words.count > at ? words[at].uppercased() : ""
+        if goesOn { goesOn = false; return text }
+        let verb = text.split(separator: " ").first?.uppercased() ?? ""
         sendsData = kind == .smtp && verb == "DATA"
         if kind == .pop3 { expected.append(verb == "RETR" || verb == "TOP") }
-        let shown: Int
-        switch verb {
-        case "AUTH", "AUTHENTICATE": shown = at + 2
-        case "LOGIN", "PASS", "APOP": shown = at + 1
-        default: return text
-        }
-        login = true
-        tag = words[0]
-        return words.prefix(shown).joined(separator: " ") + (words.count > shown ? " " + Self.hidden : "")
+        return text
     }
 
     private func answer(_ text: String) -> String {
         switch kind {
         case .smtp:
-            let code = text.prefix(3)
-            if login, code != "334", !text.dropFirst(3).hasPrefix("-") { login = false }
-            if sendsData, code == "354" { sendsData = false; dataFollows = true }
-        case .imap: if login, text.hasPrefix(tag + " ") { login = false }
+            if sendsData, text.hasPrefix("354") { sendsData = false; dataFollows = true }
+        case .imap: break
         case .pop3:
+            if text == "+" || text.hasPrefix("+ ") { goesOn = true }
             guard text.hasPrefix("+OK") || text.hasPrefix("-ERR") else { break }
-            login = false
+            goesOn = false
             if !expected.isEmpty, expected.removeFirst(), text.hasPrefix("+OK") { messageFollows = true }
         }
         return text

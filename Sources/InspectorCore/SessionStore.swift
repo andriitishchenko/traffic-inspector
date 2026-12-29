@@ -131,7 +131,10 @@ public final class SessionStore: @unchecked Sendable {
     /// Not in the index yet, and those of them still to be tried, the newest last.
     private var missing: Set<UUID> = [], toIndex: [UUID] = []
     private var isIndexing = false, isClosed = false
+    /// Copies and exports under way.
+    private var users = 0
     private let indexer = DispatchQueue(label: "inspector.session-store.index", qos: .utility)
+    private var claimed: SessionClaim?
 
     public static let fileExtension = "tisession"
 
@@ -190,16 +193,30 @@ public final class SessionStore: @unchecked Sendable {
             url = InspectorPaths.sessions.appendingPathComponent("\(base) \(n).\(fileExtension)"); n += 1
         }
         let store = try SessionStore(url: url)
+        store.claim()
         try store.setProfile(profile)
         return store
     }
 
+    /// Says that traffic is recorded into this file, to every copy of the program, until it is closed: none of them deletes it then.
+    public func claim() { lock.withLock { if claimed == nil { claimed = SessionClaim(url) } } }
+
     /// An index that is not finished goes on when the file is opened again.
     public func close() {
-        lock.withLock { isClosed = true; toIndex = [] }
+        if lock.withLock({ isClosed = true; toIndex = []; return users == 0 }) { closeFile() }
+    }
+    private func closeFile() {
         // The last to close brings everything into the one file, which a connection for reading cannot.
         reader.close()
         writer.close()
+        lock.withLock { claimed = nil }
+    }
+
+    /// A close during `work` waits for its end: all bodies would be missing from then on, without an error.
+    func keepOpen<T>(_ work: () throws -> T) throws -> T {
+        guard lock.withLock({ if !isClosed { users += 1 }; return !isClosed }) else { throw StoreError("Session is closed") }
+        defer { if lock.withLock({ users -= 1; return isClosed && users == 0 }) { closeFile() } }
+        return try work()
     }
 
     // MARK: Writing
@@ -312,7 +329,7 @@ public final class SessionStore: @unchecked Sendable {
             w.close()
             let removed = Result { try FileManager.default.removeItem(at: url) }
             if case .success = removed {
-                SessionLibrary.delete(url)
+                SessionLibrary.deleteFiles(url)
                 lock.withLock { missing = []; toIndex = [] }
             }
             try prepareFile(w)
@@ -361,14 +378,15 @@ public final class SessionStore: @unchecked Sendable {
     /// Exchanges whose headers, bodies or files contain `text`. The index needs three characters.
     public func search(_ text: String) throws -> Set<UUID> {
         guard text.count >= 3 else { return [] }
-        let phrase = "\"" + text.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        let phrase = "\"" + text.replacingOccurrences(of: "\"", with: "\"\"", options: .literal) + "\""
         return Set(try reader.query("SELECT exchange FROM search WHERE search MATCH ?", [.text(phrase)]) { Connection.id($0) }.compactMap { $0 })
     }
 
     public func subject(_ e: Exchange) -> FilterSubject { FilterSubject(e) { [weak self] side in self?.body(e, side) ?? Data() } }
 
     /// A copy with only `exchanges`, for sharing part of a session. Its index is made when it is opened.
-    public func copy(_ exchanges: [Exchange], to target: URL) throws {
+    public func copy(_ exchanges: [Exchange], to target: URL) throws { try keepOpen { try copyOpen(exchanges, to: target) } }
+    private func copyOpen(_ exchanges: [Exchange], to target: URL) throws {
         try? FileManager.default.removeItem(at: target)
         let out = try SessionStore(url: target, indexes: false)
         defer { out.close() }
@@ -387,7 +405,35 @@ public final class SessionStore: @unchecked Sendable {
     }
 }
 
+/// A lock on a file beside the session: on the session itself it would get in the way of SQLite's own. It ends with the program, also in a crash.
+private final class SessionClaim {
+    private let file: Int32, path: String
+    static func path(_ url: URL) -> String { url.resolvingSymlinksInPath().path + "-lock" }
+
+    init?(_ url: URL) {
+        path = Self.path(url)
+        file = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        guard file >= 0 else { return nil }
+        guard flock(file, LOCK_EX | LOCK_NB) == 0 else { Darwin.close(file); return nil }
+    }
+    deinit { unlink(path); Darwin.close(file) }
+
+    static func isHeld(_ url: URL) -> Bool {
+        let f = open(path(url), O_RDWR | O_CLOEXEC)
+        guard f >= 0 else { return false }
+        defer { Darwin.close(f) }
+        return flock(f, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK
+    }
+}
+
 public enum SessionLibrary {
+    /// Whether some copy of the program records into it now.
+    public static func isInUse(_ url: URL) -> Bool { SessionClaim.isHeld(url) }
+    /// For sessions someone chose to delete.
+    public static func remove(_ url: URL) throws {
+        guard !isInUse(url) else { throw StoreError("“\(url.deletingPathExtension().lastPathComponent)” is being recorded into now, perhaps by another copy of Traffic Inspector") }
+        delete(url)
+    }
     public static func list() -> [URL] {
         ((try? FileManager.default.contentsOfDirectory(at: InspectorPaths.sessions, includingPropertiesForKeys: nil)) ?? [])
             .filter { $0.pathExtension == SessionStore.fileExtension }.sorted { $0.lastPathComponent > $1.lastPathComponent }
@@ -403,7 +449,8 @@ public enum SessionLibrary {
         _ = try fm.replaceItemAt(target, withItemAt: near)
     }
 
-    public static func delete(_ url: URL) {
+    public static func delete(_ url: URL) { deleteFiles(url); try? FileManager.default.removeItem(atPath: url.path + "-lock") }
+    fileprivate static func deleteFiles(_ url: URL) {
         for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: url.path + suffix) }
     }
     /// Deletes sessions older than `days`, except `current`. 0 keeps everything.
@@ -412,7 +459,7 @@ public enum SessionLibrary {
         guard days > 0 else { return 0 }
         let limit = Date().addingTimeInterval(-Double(days) * 86400)
         let old = list().filter { url in
-            url != current && ((try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date) ?? Date()) < limit
+            url != current && !isInUse(url) && ((try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date) ?? Date()) < limit
         }
         old.forEach(delete)
         return old.count
@@ -422,8 +469,7 @@ public enum SessionLibrary {
 /// Applies a filter to a session's exchanges; plain words are also looked up in the full-text index.
 /// Stops in the middle when its task is cancelled; the result is then of no use.
 public enum TrafficSearch {
-    /// `hidingSecrets`: conditions see what is shown with secrets replaced, so that a secret cannot be guessed letter by letter.
-    public static func filter(_ list: [Exchange], _ node: FilterNode, _ store: SessionStore, hidingSecrets: Bool = false) -> [Exchange] {
+    public static func filter(_ list: [Exchange], _ node: FilterNode, _ store: SessionStore) -> [Exchange] {
         if node.conditions.isEmpty { return list }
         // Three letters are the least the index can find.
         let words = Set(node.conditions.filter { $0.field == .text && $0.op == .contains && $0.value.count > 2 }.map(\.value))
@@ -438,17 +484,7 @@ public enum TrafficSearch {
                     AnalyzerRegistry.searchText(e, subject.body(.request), subject.body(.response)).range(of: word, options: .caseInsensitive) != nil
                 }
             } else { subject.fullText = { found[$0]?.contains(e.id) ?? false } }
-            guard hidingSecrets else { return FilterEvaluator.matches(node, subject) }
-            let safe = Redactor.exchange(e)
-            let shown = FilterSubject(safe) { side in
-                e.proto.isMail ? subject.body(side) : Redactor.message(e.message(side).headers, body: side == .request ? Redactor.sent(subject.body(side), of: e) : subject.body(side)).body
-            }
-            // The index holds the secrets too: what it finds must also be in the text without them.
-            shown.fullText = { [unowned shown] word in
-                subject.fullText?(word) == true
-                    && Redactor.text(AnalyzerRegistry.searchText(safe, shown.body(.request), shown.body(.response))).range(of: word, options: .caseInsensitive) != nil
-            }
-            return FilterEvaluator.matches(node, shown, open: subject)
+            return FilterEvaluator.matches(node, subject)
         }
     }
 }
