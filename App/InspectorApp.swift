@@ -19,6 +19,9 @@ struct InspectorApp: App {
         }
         .defaultWindowPlacement { _, context in fitting(1360, 820, context) }
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { Updates.shared.check() }.disabled(Updates.shared.isBusy)
+            }
             CommandGroup(replacing: .newItem) {
                 Button("New Session") { model.newSession() }.keyboardShortcut("n")
                 Button("Open Session…") { SessionFiles.open { openWindow(id: "session", value: $0) } }.keyboardShortcut("o")

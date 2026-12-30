@@ -144,6 +144,10 @@ inspector call list_traffic '{"filter": "status:5xx"}'
 
 Sessions hold everything in readable form. They are in `~/Library/Application Support/TrafficInspector`, for your account only, and are deleted after 7 days (Settings).
 
+## Updates
+
+**Traffic Inspector → Check for Updates…** asks GitHub for the latest release; the app never does that by itself. A newer one is downloaded if you agree, and its checksum and the developer's signature are checked. Then the macOS Installer opens. When it has finished, quit Traffic Inspector and open it again. A build made with `make run` is not signed and cannot update.
+
 ## Limits
 
 - DNS and other UDP are recorded for devices on the VPN. For apps on this Mac there is an experimental switch in Settings: the system extension then passes on all UDP of the captured apps. It is off. Streams like those of calls pass without loss, but real calls are not yet tried. **Stop** and quitting end the open UDP sockets of these apps, so a call has to connect again; a crash of the app does not. Names that macOS looks up for an app may show as those of the system. SSH is seen but not decrypted.

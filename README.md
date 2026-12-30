@@ -115,7 +115,7 @@ inspector call list_traffic '{"filter": "status:5xx"}'
 
 - Traffic is recorded in `~/Library/Application Support/TrafficInspector`, readable for your account only, and deleted after 7 days unless you change that.
 - The certificate authority is made on your Mac, and its key stays there.
-- The app has no telemetry. By itself it only sends the requests you ask for, such as **Test** (to example.com). An AI agent you connect passes what it reads to the company behind it.
+- The app has no telemetry. By itself it only sends the requests you ask for, such as **Test** (to example.com) or **Check for Updates…** (to GitHub). An AI agent you connect passes what it reads to the company behind it.
 - Rules and breakpoints are off after every start.
 
 ## Limits
