@@ -73,7 +73,7 @@ ol, ul { padding-left: 1.3em; } li { margin: 8px 0; }
 footer { margin-top: 96px; padding: 28px 0 44px; border-top: 1px solid var(--line); color: var(--soft); font-size: .95rem; }
 footer .wrap { display: flex; flex-wrap: wrap; gap: 8px 24px; } footer span { margin-right: auto; }
 @media (max-width: 720px) {
-  nav { gap: 16px; font-size: .95rem; } nav b span { display: none; } h1 { margin-top: 24px; }
+  nav { gap: 12px; font-size: .85rem; } nav b span { display: none; } h1 { margin-top: 24px; }
   .rim { border-width: 5px; }
   .rows div, .pair { grid-template-columns: 1fr; } .pair { gap: 0; } section { padding-top: 60px; }
 }
@@ -82,7 +82,7 @@ footer .wrap { display: flex; flex-wrap: wrap; gap: 8px 24px; } footer span { ma
 <body>
 <header>
 <div class="wrap">
-<nav aria-label="Main"><b><img src="icon.svg" alt=""><span>Traffic Inspector</span></b><a href="GUIDE.html">User guide</a><a href="ARCHITECTURE.html">Architecture</a><a href="{{ site.github.repository_url }}">GitHub</a></nav>
+<nav aria-label="Main"><b><img src="icon.svg" alt=""><span>Traffic Inspector</span></b><a href="GUIDE.html">User guide</a><a href="ARCHITECTURE.html">Architecture</a><a href="{{ site.github.repository_url }}">GitHub</a><a href="https://ko-fi.com/W3R22DEK1W?utm_source=traffic-inspector-website">Donate</a></nav>
 <h1>See what your apps really send</h1>
 <p class="lead">Traffic Inspector decrypts the connections of the Mac apps, phones and simulators you choose. Search them, and hold or change any message on the way.</p>
 <div class="actions"><a class="button" href="#start">Build it</a><a class="button quiet" href="GUIDE.html">Read the guide</a></div>
@@ -202,7 +202,7 @@ make run</pre>
 </section>
 </main>
 
-<footer><div class="wrap"><span>Traffic Inspector</span><a href="GUIDE.html">User guide</a><a href="ARCHITECTURE.html">Architecture</a><a href="{{ site.github.repository_url }}">GitHub</a></div></footer>
+<footer><div class="wrap"><span>Traffic Inspector</span><a href="GUIDE.html">User guide</a><a href="ARCHITECTURE.html">Architecture</a><a href="{{ site.github.repository_url }}">GitHub</a><a href="https://ko-fi.com/W3R22DEK1W?utm_source=traffic-inspector-website">Support the project</a></div></footer>
 <script>
 const wire = document.getElementById("wire");
 const move = e => {

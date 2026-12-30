@@ -5,7 +5,7 @@
 <p align="center">See, search and change the network traffic of your Mac's apps, phones and simulators.<br>
 A native macOS app, with tools for AI agents built in.</p>
 
-<p align="center"><a href="#quick-start">Quick start</a> · <a href="docs/GUIDE.md">User guide</a> · <a href="docs/ARCHITECTURE.md">Architecture</a></p>
+<p align="center"><a href="#quick-start">Quick start</a> · <a href="docs/GUIDE.md">User guide</a> · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="https://ko-fi.com/W3R22DEK1W?utm_source=traffic-inspector-readme">Support the project</a></p>
 
 ![The main window: decrypted requests of an app, and the content of a JWT found in one of them](docs/images/main-window.png)
 
