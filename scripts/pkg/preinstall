@@ -1,0 +1,29 @@
+#!/bin/bash
+# Run by the Installer as root before the new files are put in place: ends the running app, whoever started it.
+# Its own guard (`inspector guard-proxy`) must live on: should the app be killed, it puts the Mac's proxy setting back.
+app='^/Applications/Traffic Inspector\.app/Contents/MacOS/Traffic Inspector'
+# For postinstall: whose app to open again. One left by an installation that failed must not count.
+users=/var/run/traffic-inspector-reopen
+/bin/rm -f "$users"
+running=$(/usr/bin/pgrep -f "$app") || exit 0
+/bin/ps -o uid= -p "$(echo $running | /usr/bin/tr ' ' ',')" | /usr/bin/sort -u > "$users"
+
+# First the packet loss: quitting, the app would ask for a password to end it, and killed, it could not. The same as KernelLoss.offScript.
+token=/var/run/traffic-inspector-pf.token
+if [ -e "$token" ]; then
+	/sbin/pfctl -a com.apple/traffic-inspector -F all 2>/dev/null
+	/usr/sbin/dnctl -q pipe 8899 delete 2>/dev/null
+	if [ -s "$token" ]; then /sbin/pfctl -X "$(/bin/cat "$token")" 2>/dev/null; fi
+	/bin/rm -f "$token"
+fi
+
+# 15 seconds to quit properly, then by force: with a capture running, `networksetup` alone takes 4 to 8 of them.
+for signal in TERM KILL; do
+	/usr/bin/pkill -$signal -f "$app" || exit 0
+	end=$((SECONDS + 15))
+	while [ $SECONDS -lt $end ]; do
+		/usr/bin/pgrep -f "$app" >/dev/null || exit 0
+		sleep 0.1
+	done
+done
+exit 0

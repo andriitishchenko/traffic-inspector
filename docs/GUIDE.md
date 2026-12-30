@@ -146,7 +146,7 @@ Sessions hold everything in readable form. They are in `~/Library/Application Su
 
 ## Updates
 
-**Traffic Inspector → Check for Updates…** asks GitHub for the latest release; the app never does that by itself. A newer one is downloaded if you agree, and its checksum and the developer's signature are checked. Then the macOS Installer opens. When it has finished, quit Traffic Inspector and open it again. A build made with `make run` is not signed and cannot update.
+When the app opens, it asks GitHub for the latest release, and says something only if that is newer. **Traffic Inspector → Check for Updates…** does the same at any time. A newer one is downloaded if you agree, and its checksum and the developer's signature are checked. Then the macOS Installer opens. It closes a running Traffic Inspector without asking, by force if that takes more than 15 seconds, so capturing ends, and opens it again when it has finished. A build made with `make run` is not signed and cannot update.
 
 ## Limits
 

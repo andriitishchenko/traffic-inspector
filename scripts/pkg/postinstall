@@ -1,0 +1,9 @@
+#!/bin/bash
+# Run by the Installer as root when the new files are in place: opens the app again for those who had it open.
+users=/var/run/traffic-inspector-reopen
+[ -e "$users" ] || exit 0
+while read -r uid; do
+	/bin/launchctl asuser "$uid" /usr/bin/sudo -u "#$uid" /usr/bin/open "/Applications/Traffic Inspector.app" </dev/null
+done < "$users"
+/bin/rm -f "$users"
+exit 0

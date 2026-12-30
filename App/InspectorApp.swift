@@ -87,6 +87,22 @@ private struct MenuBarContent: View {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var quitSignal: DispatchSourceSignal?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        quitWhenTold()
+        Updates.shared.checkAtLaunch()
+    }
+    /// The installer of an update sends SIGTERM (scripts/pkg/preinstall), which would end the app without its cleaning up.
+    private func quitWhenTold() {
+        // Not SIG_IGN: programs started from here would inherit that.
+        signal(SIGTERM) { _ in }
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        // From the run loop: quitting waits for tasks of the main thread, which cannot run inside a block of its queue.
+        source.setEventHandler { RunLoop.main.perform { MainActor.assumeIsolated { NSApp.terminate(nil) } } }
+        source.resume()
+        quitSignal = source
+    }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let model = AppModel.shared
         // Asked a second time while the first is being worked on.

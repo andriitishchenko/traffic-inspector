@@ -20,7 +20,7 @@ ditto "$app" "$work/root/Applications/Traffic Inspector.app"
 # Not relocatable: otherwise the installer updates any other copy of the app it finds, and leaves /Applications empty.
 pkgbuild --analyze --root "$work/root" "$work/components.plist"
 plutil -replace 0.BundleIsRelocatable -bool NO "$work/components.plist"
-pkgbuild --root "$work/root" --component-plist "$work/components.plist" --identifier "$id.pkg" --version "$version" --install-location / "$work/app.pkg"
+pkgbuild --root "$work/root" --component-plist "$work/components.plist" --scripts scripts/pkg --identifier "$id.pkg" --version "$version" --install-location / "$work/app.pkg"
 
 # Without the architectures the installer asks for Rosetta on Apple silicon.
 plutil -create xml1 "$work/product.plist"
