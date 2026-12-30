@@ -95,10 +95,11 @@ It needs an environment named `release` (Settings → Environments) with these s
 |---|---|
 | `CERTIFICATES_P12` | The certificates Developer ID Application and Developer ID Installer with their keys, in one `.p12` file, as base64 |
 | `CERTIFICATES_PASSWORD` | The password of that file |
-| `ASC_KEY_P8` | The text of an App Store Connect API key (`.p8`), for notarization and signing profiles |
+| `ASC_KEY_P8` | The text of an App Store Connect API key (`.p8`), for notarization |
 | `ASC_KEY_ID`, `ASC_ISSUER_ID` | The identifiers of that key |
+| `APP_PROFILE`, `EXTENSION_PROFILE` | The Developer ID provisioning profiles of the app and of the system extension, as base64. Xcode makes them on a Mac at the first `make release` and keeps them in `~/Library/Developer/Xcode/UserData/Provisioning Profiles` |
 
-`scripts/release-secrets.sh` makes these values from your certificates and keys, and copies them to the clipboard one after another.
+`scripts/release-secrets.sh` makes the values of the certificates and keys, and copies them to the clipboard one after another.
 
 ## Connect an AI agent
 

@@ -69,10 +69,18 @@ jobs:
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          APP_PROFILE: ${{ secrets.APP_PROFILE }}
+          EXTENSION_PROFILE: ${{ secrets.EXTENSION_PROFILE }}
         run: |
           export ASC_KEY_PATH="$RUNNER_TEMP/key.p8"
           printf '%s\n' "$ASC_KEY_P8" > "$ASC_KEY_PATH"
           unset ASC_KEY_P8
+          export APP_PROFILE_PATH="$RUNNER_TEMP/app.provisionprofile" EXTENSION_PROFILE_PATH="$RUNNER_TEMP/extension.provisionprofile"
+          printf '%s' "$APP_PROFILE" | base64 --decode > "$APP_PROFILE_PATH"
+          printf '%s' "$EXTENSION_PROFILE" | base64 --decode > "$EXTENSION_PROFILE_PATH"
+          for profile in "$APP_PROFILE_PATH" "$EXTENSION_PROFILE_PATH"; do
+            [ -s "$profile" ] || { echo "::error::No profile in APP_PROFILE or EXTENSION_PROFILE"; exit 1; }
+          done
           make pkg
 
       - name: Remove the keys

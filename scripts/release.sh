@@ -2,6 +2,7 @@
 # Makes build/export/Traffic Inspector.app, signed with Developer ID. Run by `make release`.
 # The archive is made unsigned: signing it would need development profiles, and those need every Mac registered with the team.
 # The export signs it and makes the Developer ID profiles; it reads the entitlements from a signature, so a temporary one carries them.
+# With APP_PROFILE_PATH and EXTENSION_PROFILE_PATH it is signed here with these profiles instead: Apple lets no API key make them for the export.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -22,6 +23,31 @@ entitlements() {
 }
 entitlements App/TrafficInspector.entitlements build/app.entitlements
 entitlements Extension/InspectorExtension.entitlements build/extension.entitlements
+
+if [ -n "${APP_PROFILE_PATH:-}" ]; then
+	identity=$(scripts/identity.sh "Developer ID Application" "$team")
+	sign() { codesign -f -s "$identity" -o runtime --timestamp "$@"; }
+	# What the export adds by itself.
+	named() {
+		plutil -insert 'com\.apple\.application-identifier' -string "$team.$2" "$1"
+		plutil -insert 'com\.apple\.developer\.team-identifier' -string "$team" "$1"
+	}
+	named build/app.entitlements "$id"
+	named build/extension.entitlements "$extension"
+	mkdir -p build/export
+	ditto "$app" "build/export/Traffic Inspector.app"
+	app="build/export/Traffic Inspector.app"
+	cp "$APP_PROFILE_PATH" "$app/Contents/embedded.provisionprofile"
+	cp "$EXTENSION_PROFILE_PATH" "$app/Contents/Library/SystemExtensions/$extension.systemextension/Contents/embedded.provisionprofile"
+	# From the inside out: a signature covers what is in it.
+	for library in "$app"/Contents/Frameworks/*; do [ ! -e "$library" ] || sign "$library"; done
+	sign -i "$id.tool" "$app/Contents/Helpers/inspector"
+	sign --entitlements build/extension.entitlements "$app/Contents/Library/SystemExtensions/$extension.systemextension"
+	sign --entitlements build/app.entitlements "$app"
+	codesign --verify --deep --strict "$app"
+	exit
+fi
+
 codesign -f -s - -o runtime -i "$id.tool" "$app/Contents/Helpers/inspector"
 codesign -f -s - -o runtime --entitlements build/extension.entitlements "$app/Contents/Library/SystemExtensions/$extension.systemextension"
 codesign -f -s - -o runtime --entitlements build/app.entitlements "$app"
