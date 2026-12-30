@@ -268,6 +268,35 @@ final class AgentTests: XCTestCase {
         XCTAssertEqual(r["exported"], 1)
     }
 
+    func testAMailConnectionIsNotCountedAsAMessage() async throws {
+        let store = try XCTUnwrap(host.liveStore), message = Data("Subject: Hello\r\n\r\nbody".utf8)
+        for (method, body) in [(Exchange.sessionMethod, Data()), ("SEND", message)] {
+            var e = Exchange(flowID: UUID(), source: TrafficSource(name: "App"), proto: .smtp, interception: .plaintext, scheme: "smtp", host: "h.test", port: 25, method: method, target: "")
+            (e.endedAt, e.request.bodySize) = (Date(), body.count)
+            try AnalyzerRegistry.finish(&e, request: body, response: Data(), store: store)
+            host.engine?.recorder.onExchange?(e)
+        }
+        let r = try await call("export_traffic", ["format": "eml"])
+        XCTAssertEqual(r["exported"], 1)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: XCTUnwrap(r["path"]?.string)).count, 1)
+    }
+
+    func testACutRequestIsLeftOutOfCurlAndSaidSo() async throws {
+        var cut = Exchange(flowID: UUID(), source: TrafficSource(name: "App"), proto: .http1, interception: .plaintext, scheme: "http", host: "h.test", port: 80, method: "POST", target: "/cut")
+        (cut.endedAt, cut.request.bodySize, cut.request.truncated) = (Date(), 9, true)
+        try AnalyzerRegistry.finish(&cut, request: Data("begin".utf8), response: Data(), store: try XCTUnwrap(host.liveStore))
+        host.engine?.recorder.onExchange?(cut)
+        let none = await refusal("export_traffic", ["format": "curl"])
+        XCTAssertTrue(none.contains("only the beginning"), none)
+        try put("/whole", "a=1")
+        let r = try await call("export_traffic", ["format": "curl"])
+        XCTAssertEqual(r["exported"], 1)
+        XCTAssertTrue(r["hint"]?.string?.contains("1 left out") == true)
+        let har = try await call("export_traffic", ["format": "har"])
+        XCTAssertEqual(har["exported"], 2)
+        XCTAssertNil(har["hint"])
+    }
+
     func testCallsAtTheSameTimeDoNotUndoEachOther() async throws {
         host.profile.scope.mode = .selected
         host.profile.scope.apps = []

@@ -102,6 +102,7 @@ private struct ExportSheet: View {
     private var chosen: [Exchange] {
         (what == .visible ? traffic.visible : what == .selected ? traffic.selectedExchanges : traffic.exchanges).filter(\.isFinished)
     }
+    private var writable: [Exchange] { chosen.filter(exporter.takes) }
     private var exporter: Exporter { ExporterRegistry.all.first { $0.id == format } ?? ExporterRegistry.all[0] }
 
     var body: some View {
@@ -113,12 +114,15 @@ private struct ExportSheet: View {
             }.pickerStyle(.radioGroup)
             Picker("Format", selection: $format) { ForEach(ExporterRegistry.all, id: \.id) { Text($0.name).tag($0.id) } }
             Text("Everything is written as it was sent, passwords and session cookies too.").font(.callout).foregroundStyle(.secondary)
+            let cut = format == "curl" ? chosen.filter(CurlExporter.isCut).count : 0
+            if cut > 0 { Text("\(cut) left out: only the beginning of the request's body was recorded").font(.callout).foregroundStyle(.secondary) }
             if let problem { Text(problem).foregroundStyle(.red) }
             HStack {
                 if working { ProgressView().controlSize(.small) }
                 Spacer()
+                let count = writable.count
                 Button("Cancel") { dismiss() }
-                Button("Export \(chosen.count)…") { export() }.keyboardShortcut(.defaultAction).disabled(chosen.isEmpty || working)
+                Button("Export \(count)…") { export() }.keyboardShortcut(.defaultAction).disabled(count == 0 || working)
             }
         }.formStyle(.grouped).frame(width: 520)
     }
@@ -126,7 +130,7 @@ private struct ExportSheet: View {
     private func export() {
         let x = exporter
         guard let url = SessionFiles.destination(name: "traffic" + (x.fileExtension.map { ".\($0)" } ?? "")) else { return }
-        let list = chosen, store = traffic.store
+        let list = writable, store = traffic.store
         working = true
         Task {
             do {

@@ -198,12 +198,16 @@ extension AgentTools {
         var (store, list) = try await matching(a)
         if a["ids"] != nil { let chosen = Set(try find(all: a["ids"], a).map(\.id)); list = list.filter { chosen.contains($0.id) } }
         // What the format has no place for is not counted as written.
-        let ready = list.filter { e in e.isFinished && (["har", "curl"].contains(x.id) ? e.proto.isHTTP : x.id == "eml" ? e.proto.isMail : x.id != "files" || !e.files.isEmpty) }
-        guard !ready.isEmpty else { throw AgentError(list.isEmpty ? "Nothing matches" : "Nothing of what matches can be written as \(x.id)") }
+        let ready = list.filter { $0.isFinished && x.takes($0) }
+        let cut = x.id == "curl" ? list.filter { $0.isFinished && CurlExporter.isCut($0) }.count : 0
+        let leftOut = cut > 0 ? "\(cut) left out: only the beginning of the request's body was recorded" : nil
+        guard !ready.isEmpty else { throw AgentError(list.isEmpty ? "Nothing matches" : "Nothing of what matches can be written as \(x.id)" + (leftOut.map { ". \($0)" } ?? "")) }
         let url = newFile(a["name"]?.string ?? "traffic", x.fileExtension)
         defer { writing.remove(url.path) }
         try await Task.detached { [store] in try ExporterRegistry.export(ready, with: x.id, from: store, to: url) }.value
-        return ["path": .string(url.path), "exported": .int(ready.count)]
+        var out: [String: JSONValue] = ["path": .string(url.path), "exported": .int(ready.count)]
+        if let leftOut { out["hint"] = .string(leftOut) }
+        return .object(out)
     }
 
     /// A file of this name that is not there yet, nor being written by another call: agents never overwrite. Take it out of `writing` when it is done.

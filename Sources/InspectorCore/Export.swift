@@ -13,7 +13,13 @@ public protocol Exporter: Sendable {
     var name: String { get }
     /// Nil when the export is a folder.
     var fileExtension: String? { get }
+    /// Whether the exchange is written: the format may have no place for it.
+    func takes(_ e: Exchange) -> Bool
     func export(_ items: AnySequence<ExportItem>, to url: URL) throws
+}
+
+extension Exporter {
+    public func takes(_ e: Exchange) -> Bool { true }
 }
 
 public enum ExporterRegistry {
@@ -42,13 +48,16 @@ private func iso(_ d: Date) -> String {
 public struct HARExporter: Exporter {
     public let id = "har", name = "HAR (Charles, Proxyman, Burp, DevTools)", fileExtension: String? = "har"
     public init() {}
+    public func takes(_ e: Exchange) -> Bool { e.proto.isHTTP }
+    /// The comment of a cut message. The import knows it again.
+    static let cut = "Only the beginning of the body was recorded"
 
     public func export(_ items: AnySequence<ExportItem>, to url: URL) throws {
         // Written entry by entry.
         let out = try Output(url)
         try out.write(#"{"log":{"version":"1.2","creator":{"name":"Traffic Inspector","version":"1.0"},"entries":["#)
         var first = true
-        for item in items where item.exchange.proto.isHTTP {
+        for item in items where takes(item.exchange) {
             if !first { try out.write(",") }
             first = false
             try out.write(JSONSerialization.data(withJSONObject: entry(item), options: [.withoutEscapingSlashes]))
@@ -75,10 +84,12 @@ public struct HARExporter: Exporter {
             content["text"] = i.response.base64EncodedString()
             content["encoding"] = "base64"
         }
-        return ["startedDateTime": iso(e.startedAt), "time": total, "request": request,
-                "response": ["status": e.status ?? 0, "statusText": e.statusText ?? "", "httpVersion": e.proto.rawValue,
-                             "headers": pairs(e.response.headers), "cookies": [], "content": content,
-                             "redirectURL": e.response.headers.first("Location") ?? "", "headersSize": -1, "bodySize": e.response.bodySize],
+        var response: [String: Any] = ["status": e.status ?? 0, "statusText": e.statusText ?? "", "httpVersion": e.proto.rawValue,
+                                       "headers": pairs(e.response.headers), "cookies": [], "content": content,
+                                       "redirectURL": e.response.headers.first("Location") ?? "", "headersSize": -1, "bodySize": e.response.bodySize]
+        if e.request.truncated { request["comment"] = Self.cut }
+        if e.response.truncated { response["comment"] = Self.cut }
+        return ["startedDateTime": iso(e.startedAt), "time": total, "request": request, "response": response,
                 "cache": [String: Any](), "timings": ["send": 0, "wait": wait, "receive": max(0, total - wait)],
                 "comment": e.note ?? "", "_app": e.source.name]
     }
@@ -132,10 +143,12 @@ public struct CSVExporter: Exporter {
 public struct EMLExporter: Exporter {
     public let id = "eml", name = "Mail messages (.eml files)", fileExtension: String? = nil
     public init() {}
+    /// The connection itself is listed too, and has no message.
+    public func takes(_ e: Exchange) -> Bool { e.proto.isMail && e.method != Exchange.sessionMethod }
     public func export(_ items: AnySequence<ExportItem>, to url: URL) throws {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         var names = UniqueNames()
-        for i in items where i.exchange.proto.isMail {
+        for i in items where takes(i.exchange) {
             for data in [i.request, i.response] where !data.isEmpty {
                 try data.write(to: url.appendingPathComponent(names.next((i.exchange.mail?.subject).flatMap { $0.isEmpty ? nil : $0 } ?? "message", ext: "eml")))
             }
@@ -146,12 +159,13 @@ public struct EMLExporter: Exporter {
 public struct FilesExporter: Exporter {
     public let id = "files", name = "Uploaded, downloaded and attached files", fileExtension: String? = nil
     public init() {}
+    public func takes(_ e: Exchange) -> Bool { !e.files.isEmpty }
     private struct Entry: Encodable { var savedAs, name, type, sha256, url, app, direction: String; var size: Int; var at: Date }
 
     public func export(_ items: AnySequence<ExportItem>, to url: URL) throws {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         var names = UniqueNames(), manifest: [Entry] = []
-        for i in items {
+        for i in items where takes(i.exchange) {
             for (side, body) in [(Side.request, i.request), (.response, i.response)] {
                 for f in FileInspector.files(in: i.exchange, side: side, body: body) {
                     let saved = names.next(f.info.name)
@@ -171,9 +185,12 @@ public struct FilesExporter: Exporter {
 public struct CurlExporter: Exporter {
     public let id = "curl", name = "cURL commands", fileExtension: String? = "sh"
     public init() {}
+    public func takes(_ e: Exchange) -> Bool { e.proto.isHTTP && !Self.isCut(e) }
+    /// Its command would send another request, and nobody would notice.
+    public static func isCut(_ e: Exchange) -> Bool { e.proto.isHTTP && e.request.truncated }
     public func export(_ items: AnySequence<ExportItem>, to url: URL) throws {
         let out = try Output(url)
-        for i in items where i.exchange.proto.isHTTP { try out.write(Self.command(i.exchange, body: i.request) + "\n\n") }
+        for i in items where takes(i.exchange) { try out.write(Self.command(i.exchange, body: i.request) + "\n\n") }
     }
     public static func command(_ e: Exchange, body: Data) -> String {
         // Literal, or a quote with an accent after it would be passed over, and the shell would run what follows.
@@ -295,6 +312,9 @@ public enum HARImporter {
             let got = bytes(r["content"])
             e.request.bodySize = sent.count
             e.response.bodySize = got.count
+            // Or it could be sent again as if it were whole.
+            if q["comment"] as? String == HARExporter.cut { (e.request.truncated, e.request.bodySize) = (true, max(sent.count, q["bodySize"] as? Int ?? 0)) }
+            if r["comment"] as? String == HARExporter.cut { (e.response.truncated, e.response.bodySize) = (true, max(got.count, r["bodySize"] as? Int ?? 0)) }
             try AnalyzerRegistry.finish(&e, request: sent, response: got, store: store)
             count += 1
         }

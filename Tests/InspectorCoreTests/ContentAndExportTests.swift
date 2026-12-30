@@ -199,6 +199,34 @@ final class ExportTests: XCTestCase {
         XCTAssertTrue(CurlExporter.command(e, body: Data([0, 0, 0, 0, 5, 0x0A, 3]) + Data("bob".utf8)).hasPrefix("echo AAAAAAUKA2JvYg== | base64 -D | curl"))
     }
 
+    /// A command with half of the body would send another request, and nobody would notice.
+    func testACutRequestIsNoCommandAndMarkedInHAR() throws {
+        let store = try SessionStore(url: dir.appendingPathComponent("cut.tisession"))
+        var cut = makeExchange(target: "/cut"), whole = makeExchange(target: "/whole")
+        cut.request.bodySize = 9
+        cut.request.truncated = true
+        try AnalyzerRegistry.finish(&cut, request: Data("begin".utf8), response: Data(), store: store)
+        whole.request.bodySize = 5
+        whole.response.truncated = true
+        try AnalyzerRegistry.finish(&whole, request: Data("whole".utf8), response: Data(), store: store)
+        let sh = dir.appendingPathComponent("cut.sh"), har = dir.appendingPathComponent("cut.har")
+        try CurlExporter().export(ExporterRegistry.items([cut, whole], from: store), to: sh)
+        let text = try String(contentsOf: sh, encoding: .utf8)
+        XCTAssertFalse(text.contains("/cut"), text)
+        XCTAssertTrue(text.contains("/whole"), "a cut answer does not matter here")
+        try HARExporter().export(ExporterRegistry.items([cut, whole], from: store), to: har)
+        let root = try JSONSerialization.jsonObject(with: Data(contentsOf: har)) as? [String: [String: Any]]
+        let entries = try XCTUnwrap(root?["log"]?["entries"] as? [[String: Any]])
+        func isMarked(_ i: Int, _ side: String) -> Bool { (entries[i][side] as? [String: Any])?["comment"] != nil }
+        XCTAssertEqual([isMarked(0, "request"), isMarked(0, "response"), isMarked(1, "request"), isMarked(1, "response")], [true, false, false, true])
+        let into = try SessionStore(url: dir.appendingPathComponent("again.tisession"))
+        XCTAssertEqual(try HARImporter.load(har, into: into), 2)
+        let again = try into.exchanges(), first = try XCTUnwrap(again.first { $0.target == "/cut" }), second = try XCTUnwrap(again.first { $0.target == "/whole" })
+        XCTAssertEqual([first.request.truncated, first.response.truncated, second.request.truncated, second.response.truncated], [true, false, false, true])
+        XCTAssertEqual([first.request.bodySize, second.request.bodySize], [9, 5])
+        XCTAssertEqual(into.body(first, .request), Data("begin".utf8))
+    }
+
     /// Nobody here can decode zstd: sent without the header, the server would take the packed bytes for the content.
     func testCurlSaysHowABodyThatCannotBeDecodedIsPacked() {
         var e = makeExchange()
