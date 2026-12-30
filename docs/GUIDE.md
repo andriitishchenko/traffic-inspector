@@ -140,7 +140,7 @@ inspector call list_traffic '{"filter": "status:5xx"}'
 
 - A **profile** is all settings, filters, rules and breakpoints. Switch in the toolbar or the menu bar. How devices connect (access from the network, VPN, WireGuard, the proxy port) belongs to the Mac and stays as it is when you switch. No keys and no traffic in it.
 - A **session** is recorded traffic with a copy of its profile. Opened ones have their own window and do not disturb the capture. **Use Its Profile** takes the settings over. A saved session can have a password.
-- **Export** what the filter shows, the selection or everything: HAR, JSON lines, CSV, mail, files with a list, cURL. Passwords, tokens and cookies are replaced unless you say otherwise; mail, files and free text are not, so look through them first. HAR files can be opened too.
+- **Export** what the filter shows, the selection or everything: HAR, JSON lines, CSV, mail, files with a list, cURL. Nothing is hidden in them, passwords, tokens and cookies included, so look through a file before you pass it on. HAR files can be opened too.
 
 Sessions hold everything in readable form. They are in `~/Library/Application Support/TrafficInspector`, for your account only, and are deleted after 7 days (Settings).
 
