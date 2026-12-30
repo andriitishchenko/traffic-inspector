@@ -93,8 +93,10 @@ struct MainView: View {
             ToolbarItem(placement: .navigation) { title }
         }
         ToolbarItem(placement: .navigation) {
-            Button { NSWorkspace.shared.open(AppModel.supportPage) } label: { Text("Support Project").padding(.horizontal, 10) }
-                .help("Opens the page of the project on Ko-fi")
+            Button { NSWorkspace.shared.open(AppModel.supportPage) } label: {
+                Label("Support Project", systemImage: "cup.and.saucer.fill").labelStyle(.titleAndIcon).padding(.horizontal, 10)
+            }
+            .help("Opens the page of the project on Ko-fi")
         }
         // Keeps the rest at the right edge, which a flexible ToolbarSpacer does not do here.
         ToolbarItem(placement: .principal) { Spacer() }
