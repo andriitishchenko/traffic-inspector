@@ -15,7 +15,7 @@ settings:
     ENABLE_HARDENED_RUNTIME: YES
     SWIFT_VERSION: "6.0"
     MACOSX_DEPLOYMENT_TARGET: "15.0"
-    MARKETING_VERSION: "1.1.0"
+    MARKETING_VERSION: "1.2.0"
     CURRENT_PROJECT_VERSION: "1"
     # The extension's identifier must start with the app's.
     TI_APP_ID: at.traffic-inspector
