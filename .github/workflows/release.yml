@@ -93,3 +93,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" build/TrafficInspector-*.pkg --verify-tag --generate-notes --title "Traffic Inspector ${GITHUB_REF_NAME#v}"
+
+      # A commit in main: Homebrew reads the cask from there, not from the tag.
+      - name: Update the Homebrew cask
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v} cask="$RUNNER_TEMP/cask.rb"
+          file="repos/$GITHUB_REPOSITORY/contents/Casks/traffic-inspector.rb"
+          sum=$(shasum -a 256 "build/TrafficInspector-$version.pkg" | cut -d ' ' -f 1)
+          blob=$(gh api "$file?ref=main" --jq .sha)
+          gh api "$file?ref=main" -H "Accept: application/vnd.github.raw+json" > "$cask"
+          sed -i '' -e "s/^  version \".*\"/  version \"$version\"/" -e "s/^  sha256 \".*\"/  sha256 \"$sum\"/" "$cask"
+          grep -qF "  version \"$version\"" "$cask" && grep -qF "  sha256 \"$sum\"" "$cask" || { echo "::error::No version or sha256 to replace in the cask"; exit 1; }
+          gh api -X PUT "$file" -f branch=main -f message="chore: Homebrew cask $version" -f sha="$blob" -f content="$(base64 -i "$cask")" --silent

@@ -89,7 +89,7 @@ macOS loads it only from a signed and notarized app, so you need an Apple Develo
 
 ### Release on GitHub
 
-A tag such as `v1.0.0` starts [the release workflow](.github/workflows/release.yml): it runs `make pkg` on GitHub's Mac and puts the installer in Releases. The tag must match `MARKETING_VERSION` in `project.yml`.
+A tag such as `v1.0.0` starts [the release workflow](.github/workflows/release.yml): it runs `make pkg` on GitHub's Mac and puts the installer in Releases, then writes its version and checksum to [the Homebrew cask](Casks/traffic-inspector.rb) in `main`. The tag must match `MARKETING_VERSION` in `project.yml`.
 
 It needs an environment named `release` (Settings → Environments) with these secrets. Let it take only tags `v*`, and require your approval.
 
