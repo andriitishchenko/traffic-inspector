@@ -28,6 +28,8 @@ final class AppModel {
     private(set) var live: TrafficModel?
     var page: Page? = UserDefaults.standard.string(forKey: "page").flatMap(Page.init) ?? .traffic { didSet { UserDefaults.standard.set(page?.rawValue, forKey: "page") } }
     var alert: String? { didSet { if let alert { Log.app.error("\(alert, privacy: .private)") } } }
+    /// The mark at the end says which app a visitor came from, for the statistics of the page: each app and website has its own.
+    static let supportPage = URL(string: "https://ko-fi.com/codenrch?utm_source=traffic-inspector&utm_medium=app")!
     /// Short-lived information at the bottom of the window.
     var notice: String?
 

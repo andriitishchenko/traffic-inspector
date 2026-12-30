@@ -24,6 +24,8 @@ struct MainView: View {
             }
         }
         .toolbar { toolbar }
+        // Nothing can stand right behind the window's own title, so the toolbar shows it.
+        .toolbar(removing: .title)
         #if DEBUG
         .onAppear { if Screenshots.shows("session"), let path = UserDefaults.standard.string(forKey: "file") { openWindow(id: "session", value: URL(fileURLWithPath: path)) } }
         #endif
@@ -73,6 +75,8 @@ struct MainView: View {
         }
     }
 
+    private var title: some View { Text("Traffic Inspector").font(.headline).padding(.leading, 6).padding(.trailing, 20) }
+
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
         @Bindable var model = model
         ToolbarItemGroup(placement: .navigation) {
@@ -83,6 +87,17 @@ struct MainView: View {
             Toggle(isOn: Binding(get: { !model.isRecording }, set: { model.isRecording = !$0 })) { Label("Pause recording", systemImage: "pause") }
                 .help("Traffic goes on, but is not recorded")
         }
+        if #available(macOS 26, *) {
+            ToolbarItem(placement: .navigation) { title }.sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .navigation) { title }
+        }
+        ToolbarItem(placement: .navigation) {
+            Button { NSWorkspace.shared.open(AppModel.supportPage) } label: { Text("Support Project").padding(.horizontal, 10) }
+                .help("Opens the page of the project on Ko-fi")
+        }
+        // Keeps the rest at the right edge, which a flexible ToolbarSpacer does not do here.
+        ToolbarItem(placement: .principal) { Spacer() }
         ToolbarItemGroup {
             Menu {
                 ForEach(model.profiles) { p in
