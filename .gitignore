@@ -14,3 +14,4 @@ xcuserdata/
 # Logs and local state
 *.log
 .DS_Store
+.claude/
