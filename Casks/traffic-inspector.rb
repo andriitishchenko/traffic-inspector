@@ -1,6 +1,6 @@
 cask "traffic-inspector" do
-  version "1.1.0"
-  sha256 "d38929e3c759b7253b923dbd3ae6c7f226916328bcfef1bc1ec95e1bbfb54532"
+  version "1.2.0"
+  sha256 "eb54108007fc66be901546670983b69afe2e589b6073b5102db22ac24d7cb061"
 
   url "https://github.com/andriitishchenko/traffic-inspector/releases/download/v#{version}/TrafficInspector-#{version}.pkg"
   name "Traffic Inspector"
