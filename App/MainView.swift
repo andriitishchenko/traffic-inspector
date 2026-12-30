@@ -7,6 +7,7 @@ struct MainView: View {
     @State private var newProfile = false
     @State private var profileName = ""
     @State private var deletesProfile = false
+    @State private var isNarrow = false
 
     var body: some View {
         @Bindable var model = model
@@ -23,6 +24,7 @@ struct MainView: View {
                 }
             }
         }
+        .onGeometryChange(for: Bool.self) { $0.size.width < 960 } action: { isNarrow = $0 }
         .toolbar { toolbar }
         // Nothing can stand right behind the window's own title, so the toolbar shows it.
         .toolbar(removing: .title)
@@ -94,7 +96,9 @@ struct MainView: View {
         }
         ToolbarItem(placement: .navigation) {
             Button { NSWorkspace.shared.open(AppModel.supportPage) } label: {
-                Label("Support Project", systemImage: "cup.and.saucer.fill").labelStyle(.titleAndIcon).padding(.horizontal, 10)
+                let label = Label("Support the Project", systemImage: "cup.and.saucer.fill")
+                // The words would push "Everything off" out of a narrow toolbar.
+                if isNarrow { label.labelStyle(.iconOnly) } else { label.labelStyle(.titleAndIcon).padding(.horizontal, 10) }
             }
             .help("Opens the page of the project on Ko-fi")
         }
