@@ -170,15 +170,28 @@ enum SessionFiles {
         return p.runModal() == .OK ? p.urls : []
     }
 
-    private static func password(_ message: String, _ info: String) -> String? {
-        let a = NSAlert(), field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+    /// `isNew`: it is typed twice, because nobody sees a mistake in it.
+    private static func password(_ message: String, _ info: String, isNew: Bool = false) -> String? {
+        let a = NSAlert(), fields = (0..<(isNew ? 2 : 1)).map { NSSecureTextField(frame: NSRect(x: 0, y: isNew ? 32 - 32 * $0 : 0, width: 260, height: 24)) }
         a.messageText = message
         a.informativeText = info
-        a.accessoryView = field
+        if isNew {
+            let both = NSView(frame: NSRect(x: 0, y: 0, width: 260, height: 56))
+            (fields[0].placeholderString, fields[1].placeholderString) = ("Password", "Repeat the password")
+            fields.forEach(both.addSubview)
+            fields[0].nextKeyView = fields[1]
+            a.accessoryView = both
+        } else { a.accessoryView = fields[0] }
         a.addButton(withTitle: "OK")
         a.addButton(withTitle: "Cancel")
-        a.window.initialFirstResponder = field
-        return a.runModal() == .alertFirstButtonReturn ? field.stringValue : nil
+        a.window.initialFirstResponder = fields[0]
+        while a.runModal() == .alertFirstButtonReturn {
+            if fields.allSatisfy({ $0.stringValue == fields[0].stringValue }) { return fields[0].stringValue }
+            a.informativeText = "The two passwords are not the same. Type them again.\n\n" + info
+            fields.forEach { $0.stringValue = "" }
+            a.window.makeFirstResponder(fields[0])
+        }
+        return nil
     }
 
     static func open(_ show: @escaping (URL) -> Void) {
@@ -197,7 +210,7 @@ enum SessionFiles {
 
     static func saveSession(_ t: TrafficModel, model: AppModel) {
         guard let u = destination(name: "session.\(SessionStore.fileExtension)"),
-              let word = password("Protect the file with a password?", "The session holds everything that was recorded, passwords included. Leave empty for a file that anybody can open.") else { return }
+              let word = password("Protect the file with a password?", "The session holds everything that was recorded, passwords included. Leave empty for a file that anybody can open.", isNew: true) else { return }
         model.engine?.recorder.flush()
         // While the panels were open nothing came into the list.
         model.tick()

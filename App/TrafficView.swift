@@ -116,6 +116,11 @@ struct TrafficView: View {
             TableColumn("ms", value: \.sortDuration) { Text($0.milliseconds.map(String.init) ?? "").monospacedDigit() }.width(min: 36, ideal: 48)
         }
         .contextMenu(forSelectionType: UUID.self) { menu($0) }
+        // Not what the filter hides: it may still be selected.
+        .onDeleteCommand {
+            let ids = traffic.selection.intersection(traffic.visible.map(\.id))
+            if !ids.isEmpty { model.attempt { try traffic.delete(ids) } }
+        }
         .overlay {
             if traffic.exchanges.isEmpty {
                 ContentUnavailableView {
