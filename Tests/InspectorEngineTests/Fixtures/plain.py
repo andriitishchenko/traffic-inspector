@@ -1,6 +1,6 @@
 """A plain HTTP server that does what servers should not. Prints its port."""
 import socket, sys, threading, time, json, gzip
-st = {"open":0, "seen":[]}; lock=threading.Lock()
+st = {"open":0, "late":0, "seen":[]}; lock=threading.Lock()
 def head(f):
     out=[]
     while True:
@@ -20,6 +20,36 @@ def serve(c):
             n=0
             for l in h:
                 if l.lower().startswith(b"content-length:"): n=int(l.split(b":")[1])
+            # A proxy that wants to know who asks; every name leads to this Mac.
+            if m==b"CONNECT":
+                if not any(l.lower().startswith(b"proxy-authorization:") for l in h):
+                    c.sendall(b"HTTP/1.1 407 Who?\r\nContent-Length: 0\r\n\r\n"); continue
+                with lock: st["seen"].append(p)
+                t=socket.create_connection(("127.0.0.1",int(p.split(":")[1])))
+                c.sendall(b"HTTP/1.1 200 Yes\r\n\r\n")
+                def back():
+                    try:
+                        while d:=t.recv(65536): c.sendall(d)
+                        c.shutdown(1)
+                    except OSError: pass
+                threading.Thread(target=back,daemon=True).start()
+                while d:=f.read1(65536): t.sendall(d)
+                t.close(); return
+            # Answers, and only then takes the body.
+            if p=="/answer-first":
+                if any(l.lower().startswith(b"expect:") for l in h): c.sendall(b"HTTP/1.1 100 Continue\r\n\r\n"); time.sleep(.2)
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"); got=0
+                while got<n and (d:=f.read1(min(65536,n-got))):
+                    got+=len(d)
+                    with lock: st["late"]=got
+                if got<n: return
+                continue
+            # No answer; until the other side hangs up.
+            if p=="/waits":
+                with lock: st["open"]+=1
+                f.read()
+                with lock: st["open"]-=1
+                return
             if p=="/early": c.sendall(b"HTTP/1.1 413 No\r\nContent-Length: 2\r\n\r\nno")
             # The bytes in the path, a pause at each dash. Those of "now" are sent before the body is read, which it never is.
             now=p.startswith("/now/")

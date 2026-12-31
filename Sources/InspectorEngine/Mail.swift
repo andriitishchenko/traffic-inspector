@@ -255,7 +255,8 @@ final class MailSession: @unchecked Sendable {
                     do {
                         try await server.stream.write(raw)
                         var startsLine = raw.suffix(2).elementsEqual([0x0D, 0x0A])
-                        while let l = try await client.readLine(limit: bodyLimit) {
+                        while true {
+                            guard let l = try await client.readLine(limit: bodyLimit) else { throw EngineError("connection closed in the middle of a message") }
                             try await server.stream.write(l)
                             if startsLine, l == Data(".\r\n".utf8) { break }
                             e.request.bodySize += l.count

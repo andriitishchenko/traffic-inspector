@@ -217,7 +217,7 @@ private struct MessageView: View {
             if info.truncated { Label("Only the beginning was recorded (limit in Settings).", systemImage: "scissors").font(.callout).padding(6) }
             // Not that of the exchange chosen before.
             if let content = content.flatMap({ $0.of == key ? $0.data : nil }) {
-                if content.isEmpty { ContentUnavailableView("No body", systemImage: "doc") } else {
+                if content.isEmpty { ContentUnavailableView("No body", systemImage: "doc").frame(maxWidth: .infinity, maxHeight: .infinity) } else {
                     BodyView(data: content, type: exchange.proto == .dns ? "application/dns-message" : info.contentType, name: exchange.path, isMail: exchange.proto.isMail, encoding: info.headers.first("grpc-encoding"), setField: exchange.proto.isHTTP ? { model.makeRule(setting: $0, to: $1, in: side, from: exchange) } : nil).id("\(exchange.id)\(side)\(content.count)")
                 }
             } else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }

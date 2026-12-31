@@ -112,7 +112,7 @@ final class AppModel {
 
         // Left behind by a crash: first of all the Mac's network.
         if SystemProxy.isLeftBehind { do { try SystemProxy.restore() } catch { alert = error.localizedDescription } }
-        if UserDefaults.standard.bool(forKey: "sessionOpen") { recovered = SessionLibrary.list().first { $0.path == UserDefaults.standard.string(forKey: "session") } }
+        if UserDefaults.standard.bool(forKey: "sessionOpen") { recovered = UserDefaults.standard.string(forKey: "session").flatMap(SessionLibrary.kept) }
         SessionLibrary.prune(days: profile.storage.keepSessionsDays, keeping: recovered)
 
         engine?.networkName = { WiFiNetwork.current() }
@@ -184,7 +184,7 @@ final class AppModel {
     func stop() { Task { do { try await setCapture(false) } catch { alert = error.localizedDescription } } }
 
     /// How often the user or an agent wanted capturing to end, and how many of these wishes are done with.
-    @ObservationIgnored private var stops = 0
+    @ObservationIgnored private(set) var stops = 0
     @ObservationIgnored private var stopped = 0
 
     /// Returns when the traffic comes here, or goes direct again.
@@ -261,7 +261,14 @@ final class AppModel {
     }
 
     private func restart() {
-        Task { do { try await setCapture(false); try await setCapture(true) } catch { alert = error.localizedDescription } }
+        Task {
+            do {
+                let mine = stops + 1
+                try await setCapture(false)
+                // Stopped by the user meanwhile, or restarted once more: the later wish counts.
+                if stops == mine { try await setCapture(true) }
+            } catch { alert = error.localizedDescription }
+        }
     }
 
     /// Takes the inspector out of the way, whatever state it is in: first the routes, then the engine.

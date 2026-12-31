@@ -2,6 +2,25 @@ import XCTest
 @testable import InspectorCore
 
 final class PresentationTests: XCTestCase {
+    func testARuleOnABodyInAnotherCharset() {
+        func run(_ action: RuleAction, _ type: String, _ body: Data) -> (String?, Data) {
+            guard case .forward(let r) = RuleEngine.apply([action], to: EditableResponse(status: 200, headers: [Header("Content-Type", type)], body: body)).0 else { return (nil, Data()) }
+            return (r.headers.first("Content-Type"), r.body)
+        }
+        let latin = "text/html; Charset=\"iso-8859-1\"; x=1", old = "née".data(using: .isoLatin1)!
+        XCTAssert(run(.replaceInBody(find: "n", with: "ü", regex: false), latin, old) == ("text/html; Charset=utf-8; x=1", Data("üée".utf8)))
+        XCTAssert(run(.replaceInBody(find: "é", with: "e", regex: true), latin, old) == (latin, Data("nee".utf8)), "ASCII is the same in both")
+        XCTAssert(run(.replaceInBody(find: "x", with: "ü", regex: false), latin, old) == (latin, old), "nothing found, nothing changed")
+        XCTAssert(run(.setBody("ü"), latin, old) == ("text/html; Charset=utf-8; x=1", Data("ü".utf8)))
+        XCTAssert(run(.setBody("ü"), "text/plain", old) == ("text/plain", Data("ü".utf8)))
+        let wide = "{\"a\":1}".data(using: .utf16LittleEndian)!
+        XCTAssert(run(.setJSON(path: "a", value: "2"), "application/json; charset=utf-16le", wide) == ("application/json; charset=utf-8", Data("{\"a\":2}".utf8)))
+        // UTF-8 under a wrong name, which many programs read as UTF-8 all the same: not encoded twice.
+        XCTAssertEqual(run(.replaceInBody(find: "n", with: "m", regex: false), latin, Data("née".utf8)).1, Data("mée".utf8))
+        XCTAssertEqual(EditableRequest.asciiHost("bücher.localhost"), "xn--bcher-kva.localhost")
+        XCTAssertEqual(EditableRequest.asciiHost("A_b.test"), "A_b.test")
+    }
+
     func testGroupsByDomainWithPathsAndCountsFailures() {
         var bad = makeExchange(target: "/v2/x")
         bad.status = 500
@@ -123,11 +142,15 @@ final class FakeNetworkSetup {
         if [ "$1" = -listallnetworkservices ]; then echo "An asterisk (*) denotes that a network service is disabled."; exec cat "$H/services"; fi
         grep -qxF -e "$2" -e "*$2" "$H/services" || { echo "$2 is not a recognized network service."; exit 4; }
         k=${1#-?et}; f="$H/$2.${k%state}"
+        [ $k = autoproxystate ] && f="$H/$2.autoproxyurl"
+        [ $k = proxyautodiscovery ] && { [ -f "$f" ] || printf 'Auto Proxy Discovery: Off\n' > "$f"; }
         [ -f "$f" ] || printf 'Enabled: No\nServer: \nPort: 0\n' > "$f"
         case "$1" in
         -get*) cat "$f";;
         *) if [ -f "$H/broken" ]; then echo broken; exit 1; fi
            case "$1" in
+           -setproxyautodiscovery) v=Off; [ "$3" = on ] && v=On; echo "Auto Proxy Discovery: $v" > "$f";;
+           -setautoproxystate) v=No; [ "$3" = on ] && v=Yes; u=$(sed -n 1p "$f"); printf '%s\nEnabled: %s\n' "$u" $v > "$f";;
            *state) v=No; [ "$3" = on ] && v=Yes; r=$(sed 1d "$f"); printf 'Enabled: %s\n%s\n' $v "$r" > "$f";;
            *) printf 'Enabled: Yes\nServer: %s\nPort: %s\n' "$3" "$4" > "$f";;
            esac;;
@@ -185,6 +208,27 @@ final class SystemSettingsTests: XCTestCase {
         try SystemProxy.restoreOwn()
         XCTAssertEqual(try SystemProxy.read(), before)
         XCTAssertFalse(SystemProxy.isOn)
+    }
+
+    /// Apps ask a script (PAC) first, and one that answers "direct" leads them past us.
+    func testAutomaticProxySettingsAreOffWhileCapturing() throws {
+        let mac = try FakeNetworkSetup(services: ["Wi-Fi", "LAN"])
+        defer { mac.end() }
+        try mac.write("Wi-Fi.autoproxyurl", "URL: http://pac.test/proxy.pac\nEnabled: Yes\n")
+        try mac.write("LAN.proxyautodiscovery", "Auto Proxy Discovery: On\n")
+        let before = try SystemProxy.read()
+        XCTAssertEqual(before.map(\.automatic), [.init(script: true), .init(discovery: true)])
+        try SystemProxy.turnOn(port: 8899)
+        XCTAssertEqual(try SystemProxy.read().map(\.automatic), [.init(), .init()])
+        try SystemProxy.turnOn(port: 8900)
+        // Something stops it from coming back: that is said, and what was there is not forgotten.
+        try mac.write("broken", "")
+        XCTAssertThrowsError(try SystemProxy.restoreOwn())
+        XCTAssertTrue(SystemProxy.isOn)
+        try FileManager.default.removeItem(at: mac.home.appendingPathComponent("broken"))
+        try SystemProxy.restoreOwn()
+        XCTAssertEqual(try SystemProxy.read(), before)
+        XCTAssertTrue(try String(contentsOf: mac.home.appendingPathComponent("Wi-Fi.autoproxyurl"), encoding: .utf8).contains("pac.test"), "its address too")
     }
 
     func testAProxyThatLostItsPasswordIsReported() throws {

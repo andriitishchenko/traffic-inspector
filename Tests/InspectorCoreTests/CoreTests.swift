@@ -445,6 +445,27 @@ final class ContentTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), [])
     }
 
+    func testAKeptSessionIsFoundThroughALinkAndItsSizeCountsTheLog() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("kept-\(UUID().uuidString)"), link = folder.appendingPathComponent("link")
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent("home/Sessions"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: folder.appendingPathComponent("home"))
+        let old = ProcessInfo.processInfo.environment["INSPECTOR_HOME"]
+        setenv("INSPECTOR_HOME", link.path, 1)
+        defer {
+            if let old { setenv("INSPECTOR_HOME", old, 1) } else { unsetenv("INSPECTOR_HOME") }
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let url = InspectorPaths.sessions.appendingPathComponent("a." + SessionStore.fileExtension), store = try SessionStore(url: url)
+        var e = makeExchange()
+        e.comment = String(repeating: "x", count: 200_000)
+        try store.save(e)
+        XCTAssertGreaterThan(SessionLibrary.size(url), 200_000, "most of it is not in the file itself before it is closed")
+        store.close()
+        XCTAssertEqual(SessionLibrary.kept(url.path)?.lastPathComponent, url.lastPathComponent)
+        XCTAssertEqual(SessionLibrary.kept(folder.appendingPathComponent("home/Sessions/" + url.lastPathComponent).path), SessionLibrary.kept(url.path))
+        XCTAssertNil(SessionLibrary.kept(url.path + "x"))
+    }
+
     func testImpossibleTimesAndSizesOfADamagedFile() {
         var e = makeExchange()
         e.startedAt = Date(timeIntervalSinceReferenceDate: 1e300)

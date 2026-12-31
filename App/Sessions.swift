@@ -24,7 +24,7 @@ struct SessionsView: View {
                     HStack {
                         VStack(alignment: .leading) {
                             Text(u.deletingPathExtension().lastPathComponent)
-                            Text(((try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0).formatted(.byteCount(style: .file))).font(.caption).foregroundStyle(.secondary)
+                            Text(SessionLibrary.size(u).formatted(.byteCount(style: .file))).font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
                         if u == model.live?.store.url { Text("current").foregroundStyle(.secondary) } else {

@@ -132,7 +132,7 @@ public final class SessionStore: @unchecked Sendable {
     private var missing: Set<UUID> = [], toIndex: [UUID] = []
     private var isIndexing = false, isClosed = false
     /// Copies and exports under way.
-    private var users = 0
+    private var users = 0, isDeleting = false
     private let indexer = DispatchQueue(label: "inspector.session-store.index", qos: .utility)
     private var claimed: SessionClaim?
 
@@ -214,9 +214,23 @@ public final class SessionStore: @unchecked Sendable {
 
     /// A close during `work` waits for its end: all bodies would be missing from then on, without an error.
     func keepOpen<T>(_ work: () throws -> T) throws -> T {
-        guard lock.withLock({ if !isClosed { users += 1 }; return !isClosed }) else { throw StoreError("Session is closed") }
+        try lock.withLock {
+            if isClosed { throw StoreError("Session is closed") }
+            if isDeleting { throw StoreError("Something is just being deleted from the session. Try again.") }
+            users += 1
+        }
         defer { if lock.withLock({ users -= 1; return isClosed && users == 0 }) { closeFile() } }
         return try work()
+    }
+
+    /// Not while the session is being saved or exported: the bodies would be missing there, without an error.
+    private func deleting(_ work: () throws -> Void) throws {
+        try lock.withLock {
+            if users > 0 { throw StoreError("The session is being saved or exported. Delete when that is done.") }
+            isDeleting = true
+        }
+        defer { lock.withLock { isDeleting = false } }
+        try work()
     }
 
     // MARK: Writing
@@ -307,7 +321,8 @@ public final class SessionStore: @unchecked Sendable {
         try writer.run(Self.savingProfile, [.blob(try ProfileStore.encode(profile))])
     }
 
-    public func delete(_ ids: [UUID]) throws {
+    public func delete(_ ids: [UUID]) throws { try deleting { try deleteNow(ids) } }
+    private func deleteNow(_ ids: [UUID]) throws {
         try writer.transaction { t in
             for id in ids {
                 for (table, column) in [("exchanges", "id"), ("bodies", "exchange"), ("frames", "exchange")] {
@@ -320,7 +335,8 @@ public final class SessionStore: @unchecked Sendable {
     }
 
     /// Starts the file anew: emptying a large one takes a minute, most of it for the index.
-    public func deleteAll() throws {
+    public func deleteAll() throws { try deleting { try deleteAllNow() } }
+    private func deleteAllNow() throws {
         guard !isReadOnly else { throw StoreError("The session is open for reading only") }
         let profile = profile()
         // What is recorded meanwhile waits, and goes into the new file.
@@ -437,6 +453,15 @@ public enum SessionLibrary {
     public static func list() -> [URL] {
         ((try? FileManager.default.contentsOfDirectory(at: InspectorPaths.sessions, includingPropertiesForKeys: nil)) ?? [])
             .filter { $0.pathExtension == SessionStore.fileExtension }.sorted { $0.lastPathComponent > $1.lastPathComponent }
+    }
+    /// The one of `list` at a path noted earlier. The folder may be reached through a link, which `list` follows.
+    public static func kept(_ path: String) -> URL? {
+        let wanted = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        return list().first { $0.resolvingSymlinksInPath() == wanted }
+    }
+    /// With what is still in SQLite's log beside it: nearly everything of a session that is open or was not closed.
+    public static func size(_ url: URL) -> Int64 {
+        ["", "-wal"].reduce(0) { $0 + (((try? FileManager.default.attributesOfItem(atPath: url.path + $1))?[.size] as? Int64) ?? 0) }
     }
     /// Moves a finished file to where the user wants it, in place of one that is there: also onto another disk, where files cannot simply be swapped.
     public static func move(_ file: URL, to target: URL) throws {

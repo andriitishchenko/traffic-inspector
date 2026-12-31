@@ -159,6 +159,8 @@ public protocol InspectorModule: AnyObject, Observable, Sendable {
     var status: String { get }
     /// Asked anew each time: ports come and go.
     var options: [ModuleOption] { get }
+    /// What it was started with, by whomever.
+    var started: [String: String] { get }
     func start(_ options: [String: String]) async throws
     func stop()
     func send(_ data: Data) async throws
@@ -167,6 +169,7 @@ public protocol InspectorModule: AnyObject, Observable, Sendable {
 }
 
 extension InspectorModule {
+    public var started: [String: String] { [:] }
     public func send(_ data: Data) async throws { throw ModuleError("\(info.name) cannot send") }
     public nonisolated func read(_ file: Data) throws -> [ModuleRecord] { throw ModuleError("This module reads no files") }
 

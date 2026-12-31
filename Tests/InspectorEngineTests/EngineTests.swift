@@ -112,6 +112,17 @@ final class EngineTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(e.response.bodySize, store.rawBody(e.id, .response)?.count)
     }
 
+    /// The app's own proxy may be encrypted itself: then the connection to the server is TLS in TLS.
+    func testATunnelThroughAnEncryptedProxyIsRead() async throws {
+        for proxy in ["http://web.test:80", "https://web.test:443"] {
+            let r = try await run("/usr/bin/curl", ["-sS", "--max-time", "20", "--preproxy", "socks5h://127.0.0.1:\(engine.port)", "-x", proxy, "--proxy-cacert", ca, "--cacert", ca,
+                                                    "https://h2.test:\(Self.servers!.http2Port)/inside"])
+            XCTAssertEqual(r.out, "GET /inside ", proxy)
+        }
+        let all = try await recorded(4)
+        XCTAssertEqual(all.map { "\($0.method) \($0.host) \($0.interception)" }, ["CONNECT web.test plaintext", "GET h2.test decrypted", "CONNECT web.test decrypted", "GET h2.test decrypted"])
+    }
+
     func testPlainHTTPThroughTheProxy() async throws {
         let r = try await curl("http://web.test/a", "http://web.test/b")
         XCTAssertTrue(r.out.contains("\"/a\"") && r.out.contains("\"/b\""), r.out)
@@ -820,6 +831,41 @@ final class EngineTests: XCTestCase, @unchecked Sendable {
         let second = try await two
         XCTAssertEqual(second["farewell"] as? Bool, true)
         XCTAssertTrue(engine.vpnDevices.connected.isEmpty)
+    }
+
+    /// One datagram that cannot leave closes a socket, as when the network is away for a moment.
+    func testVPNOutlivesAnOutage() async throws {
+        try await startVPN()
+        engine.vpnPorts = (0, 0)
+        try await start { $0.ingress.allowDevices = true; $0.ingress.vpnEnabled = true; $0.ingress.wireGuardEnabled = true; $0.ingress.wireGuardPort = 0 }
+        let phone = try engine.vpnDevices.add(name: "Phone"), vm = try engine.vpnDevices.add(name: "VM"), vpn = try XCTUnwrap(engine.vpn)
+        let sockets = [try XCTUnwrap(vpn.ike), try XCTUnwrap(vpn.nat), try XCTUnwrap(engine.wireGuard?.socket)], ports = sockets.map(\.number)
+        // The system refuses this address to who did not ask for it: nothing leaves this Mac.
+        func fail() async throws {
+            for s in sockets {
+                let c = try XCTUnwrap(s.channel)
+                do { try await c.writeAndFlush(AddressedEnvelope(remoteAddress: SocketAddress(ipAddress: "255.255.255.255", port: 9), data: ByteBuffer(string: "x"))).get(); XCTFail("sent") } catch {}
+                XCTAssertFalse(c.isActive)
+            }
+        }
+        async let connected = connect(phone, ["farewell"])
+        for _ in 0..<200 where engine.vpnDevices.connected.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+        try await Task.sleep(for: .milliseconds(300))
+        try await fail()
+        for _ in 0..<100 where !sockets.allSatisfy({ $0.channel?.isActive == true }) { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertEqual(sockets.map { $0.channel?.localAddress?.port }, ports)
+        // The keys are still known: the device hears that it was removed.
+        try engine.vpnDevices.remove(phone.id)
+        let first = try await connected
+        XCTAssertEqual(first["farewell"] as? Bool, true)
+        let second = try await connect(vm, ["alive"])
+        XCTAssertEqual(second["alive"] as? Bool, true)
+
+        // Stopped while a socket is away: the ports stay free.
+        try await fail()
+        await engine.stop()
+        try await Task.sleep(for: .seconds(1))
+        for port in ports { try await DatagramBootstrap(group: MultiThreadedEventLoopGroup.singleton).bind(host: "0.0.0.0", port: port).get().close() }
     }
 
     func testVPNDevicesAreKeptPrivately() throws {

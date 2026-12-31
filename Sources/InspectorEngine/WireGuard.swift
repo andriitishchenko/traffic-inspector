@@ -103,15 +103,12 @@ struct WireGuardCrypto {
 }
 
 /// A WireGuard server for one device, for those whose built-in VPN cannot be used.
-final class WireGuardServer: ChannelInboundHandler, @unchecked Sendable {
-    typealias InboundIn = AddressedEnvelope<ByteBuffer>
-    typealias OutboundOut = AddressedEnvelope<ByteBuffer>
-
+final class WireGuardServer: @unchecked Sendable {
     private let loop: EventLoop
     private let port: Int
     private let keys: WireGuardKeys
     private var crypto: WireGuardCrypto
-    private var channel: Channel?
+    private(set) var socket: UDPPort?
     /// Newest first; the previous one still receives while the device changes over.
     private var sessions: [WireGuardCrypto.Session] = []
     /// Made by the last handshake. Used only once the device has: our answer may have been lost, and it goes on with the old one.
@@ -130,20 +127,19 @@ final class WireGuardServer: ChannelInboundHandler, @unchecked Sendable {
         } output: { [weak self] in self?.send($0) }
     }
 
-    var localPort: Int { channel?.localAddress?.port ?? port }
+    var localPort: Int { socket?.number ?? port }
 
     func start() async throws {
         guard (0...65535).contains(port) else { throw EngineError("There is no UDP port \(port). Choose one up to 65535 in Settings.") }
         do {
-            channel = try await DatagramBootstrap(group: loop)
-                .channelOption(.recvAllocator, value: FixedSizeRecvByteBufferAllocator(capacity: 2048))
-                .channelInitializer { $0.pipeline.addHandler(self) }
-                .bind(host: "0.0.0.0", port: port).get()
+            let made = UDPPort(port, loop: loop, capacity: 2048) { [weak self] m, from, _ in self?.receive(m, from) }
+            try await made.open()
+            socket = made
         } catch let error as IOError where error.errnoCode == EADDRINUSE { throw EngineError("UDP port \(port) is in use by another program.") }
     }
 
     func stop() async {
-        try? await channel?.close()
+        await socket?.close()
         try? await loop.submit {
             self.network.close()
         }.get()
@@ -171,36 +167,35 @@ final class WireGuardServer: ChannelInboundHandler, @unchecked Sendable {
 
     // MARK: Packets from and to the device
 
-    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
-        let envelope = unwrapInboundIn(data), m = Data(envelope.data.readableBytesView)
-        guard ProxyIngress.isLocalNetwork(envelope.remoteAddress.ipAddress), m.count >= 32 else { return }
+    private func receive(_ m: Data, _ from: SocketAddress) {
+        guard m.count >= 32 else { return }
         switch m[0] {
         case 1:
             let index = UInt32.random(in: 1 ... .max)
             guard let made = try? crypto.answer(m, localIndex: index) else { return }
             next = made.session
-            device = envelope.remoteAddress
+            device = from
             transmit(made.reply)
         case 4:
             let index = Data(m[4..<8]).littleEndian32, counter = m[8..<16].reversed().reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
             if var new = next, new.localIndex == index, let packet = try? WireGuardCrypto.open(new.receiveKey, counter, Data(m[16...])), new.accept(counter) {
                 sessions = [new] + sessions.prefix(1)
                 next = nil
-                device = envelope.remoteAddress
+                device = from
                 if !packet.isEmpty { network.receive(packet) }
                 return
             }
             guard let i = sessions.firstIndex(where: { $0.localIndex == index }),
                   let packet = try? WireGuardCrypto.open(sessions[i].receiveKey, counter, Data(m[16...])), sessions[i].accept(counter) else { return }
-            device = envelope.remoteAddress
+            device = from
             if !packet.isEmpty { network.receive(packet) }
         default: break
         }
     }
 
     private func transmit(_ d: Data) {
-        guard let device, let channel else { return }
-        channel.writeAndFlush(AddressedEnvelope(remoteAddress: device, data: ByteBuffer(bytes: d)), promise: nil)
+        guard let device else { return }
+        socket?.send(d, to: device)
     }
 
     /// One IP packet to the device.

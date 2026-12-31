@@ -24,6 +24,11 @@ final class RelayTests: XCTestCase {
         var asked: [String] { lock.withLock { _asked } }
         func ask(_ path: String) { lock.withLock { _asked.append(path) } }
         func stream(_ n: Int) { lock.withLock { _streams += n } }
+        /// Bytes of bodies: what came with the last request, and what could be sent of `/much`.
+        private var _got = 0, _sent = 0
+        var got: Int { get { lock.withLock { _got } } set { lock.withLock { _got = newValue } } }
+        var sent: Int { lock.withLock { _sent } }
+        func send(_ n: Int) { lock.withLock { _sent += n } }
     }
     private final class Connection: ChannelInboundHandler, @unchecked Sendable {
         typealias InboundIn = ByteBuffer
@@ -36,7 +41,7 @@ final class RelayTests: XCTestCase {
         typealias InboundIn = HTTP2Frame.FramePayload
         typealias OutboundOut = HTTP2Frame.FramePayload
         let peers: Peers
-        var path = "", isOpen = false
+        var path = "", isOpen = false, got = 0
         init(_ p: Peers) { peers = p }
         private func head(_ c: ChannelHandlerContext, _ more: [(String, String)] = []) {
             c.writeAndFlush(wrapOutboundOut(.headers(.init(headers: HPACKHeaders([(":status", "200")] + more)))), promise: nil)
@@ -71,12 +76,24 @@ final class RelayTests: XCTestCase {
                 } else if path == "/long" {
                     head(context, [("x-long", h.headers.first(name: "x-long") ?? ""), ("x-cookies", String(h.headers["cookie"].count))])
                     data(context, "ok", end: true)
+                } else if path == "/answer-first" {
+                    head(context)
+                    data(context, "ok", end: true)
+                } else if path.hasPrefix("/much/") {
+                    head(context)
+                    let n = Int(path.dropFirst(6))!
+                    for i in 0..<n {
+                        context.writeAndFlush(wrapOutboundOut(.data(.init(data: .byteBuffer(ByteBuffer(repeating: 1, count: 16_384)), endStream: i == n - 1)))).whenSuccess { [peers] in peers.send(16_384) }
+                    }
                 } else if path == "/refused", peers.asked.filter({ $0 == path }).count == 1 {
                     context.writeAndFlush(wrapOutboundOut(.rstStream(.refusedStream)), promise: nil)
                 } else if path == "/dropped", peers.asked.filter({ $0 == path }).count == 1 {
                     context.channel.parent?.writeAndFlush(HTTP2Frame(streamID: .rootStream, payload: .goAway(lastStreamID: 1, errorCode: .noError, opaqueData: nil)), promise: nil)
                 } else if h.endStream { answer(context) }
             case .data(let d):
+                if case .byteBuffer(let b) = d.data { got += b.readableBytes; peers.got = got }
+                if path == "/answer-first" { return }
+                if path == "/late-refusal" { if got > 1_500_000, isOpen { context.writeAndFlush(wrapOutboundOut(.rstStream(.refusedStream)), promise: nil) }; return }
                 // Answers each piece at once: a call where both sides talk.
                 if path == "/talk", case .byteBuffer(let b) = d.data { data(context, "<" + String(buffer: b) + ">", end: d.endStream) }
                 else if d.endStream { answer(context) }
@@ -387,6 +404,243 @@ final class RelayTests: XCTestCase {
         try await eventually("it is recorded") { try recorded().first?.isFinished == true }
         XCTAssertNil(try recorded().first?.error)
         c.stream.close()
+    }
+
+    /// Only so much is on the way at once: with too little of it each round trip counts.
+    func testADistantServerIsNotSlow() async throws {
+        try await start { ($0.conditions.enabled, $0.conditions.latencyMS) = (true, 100) }
+        engine.chain.enabled = true
+        let c = try await connectHTTP2(), start = ContinuousClock.now, count = try await text(send(c, "/much/384").body).utf8.count
+        XCTAssertEqual(count, 384 * 16_384)
+        XCTAssertLessThan(start.duration(to: .now), .seconds(4))
+        c.stream.close()
+    }
+
+    func testAClientThatDoesNotReadHoldsTheServerBack() async throws {
+        let c = try await connectHTTP2(), x = try await send(c, "/much/4096")
+        try await Task.sleep(for: .seconds(2))
+        let sent = peers.sent
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(peers.sent, sent, "nothing more comes")
+        XCTAssertLessThan(sent, 24 << 20, "of 64 MB")
+        // The others go on, and so does this one when it is read.
+        let other = try await text(send(c, "/one").body), whole = try await text(x.body).utf8.count
+        XCTAssertEqual(other, "ok")
+        XCTAssertEqual(whole, 4096 * 16_384)
+        c.stream.close()
+    }
+
+    func testABodyTheServerDidNotTakeIsSentAgain() async throws {
+        for path in ["/refused", "/dropped"] {
+            let c = try await connectHTTP2()
+            // Of the connection that takes the farewell, the first stream only.
+            _ = try await text(send(c, "/one").body)
+            let before = peers.asked.count, x = try await c.exchange()
+            // The second half comes when the request is on its way for the second time.
+            try await x.send(RequestHead(method: "POST", target: path, headers: []), scheme: "https", authority: "h2.test", length: nil, hasBody: true)
+            try await x.body(Data(repeating: 1, count: 30_000))
+            await eventually("it is asked again") { peers.asked.count == before + 2 }
+            try await x.body(Data(repeating: 2, count: 30_000))
+            try await x.end(trailers: [])
+            let r = try await within(10) { try await x.response { _ in } }.0
+            XCTAssertEqual(r.status, 200, path)
+            XCTAssertEqual(peers.got, 60_000)
+            try await eventually("it is recorded") { try recorded().contains { $0.target == path && $0.request.bodySize == 60_000 } }
+            c.stream.close()
+        }
+    }
+
+    /// More than is kept.
+    func testALongBodyTheServerDidNotTakeIsNotSentAgain() async throws {
+        let c = try await connectHTTP2(), x = try await c.exchange()
+        try await x.send(RequestHead(method: "POST", target: "/late-refusal", headers: []), scheme: "https", authority: "h2.test", length: nil, hasBody: true)
+        for _ in 0..<20 { try? await x.body(Data(repeating: 1, count: 100_000)) }
+        let r = try await within(10) { try await x.response { _ in } }.0
+        XCTAssertEqual(r.status, 502)
+        XCTAssertEqual(peers.asked, ["/late-refusal"])
+        c.stream.close()
+    }
+
+    func testManyRequestsAfterAFarewellShareOneConnection() async throws {
+        let c = try await connectHTTP2()
+        _ = try await text(send(c, "/one").body)
+        try await XCTUnwrap(peers.channels.first).writeAndFlush(HTTP2Frame(streamID: .rootStream, payload: .goAway(lastStreamID: 1, errorCode: .noError, opaqueData: nil))).get()
+        try await Task.sleep(for: .milliseconds(300))
+        try await withThrowingTaskGroup(of: Int.self) { g in
+            for i in 0..<20 { g.addTask {
+                let x = try await c.exchange()
+                try await x.send(RequestHead(method: "GET", target: "/n\(i)", headers: []), scheme: "https", authority: "h2.test", length: nil, hasBody: false)
+                return try await x.response { _ in }.0.status
+            } }
+            for try await status in g { XCTAssertEqual(status, 200) }
+        }
+        XCTAssertLessThanOrEqual(peers.channels.count, 2)
+        c.stream.close()
+        await eventually("all are closed") { peers.channels.isEmpty }
+    }
+
+    func testAConnectionThatComesAfterTheClientLeftIsClosed() async throws {
+        let mayGoOn = Guarded(false), isDialing = Guarded(false), engine = self.engine!, place = try XCTUnwrap(engine.upstream.addresses["h2.test:443"])
+        let pool = ServerPool { _, _, _, _ in
+            let s = try await engine.upstream.connect(host: place.host, port: place.port, conditions: nil), name = try await engine.upstream.startTLS(s, host: "h2.test", protocols: ["h2"], insecure: true)
+            isDialing.value = true
+            while !mayGoOn.value { try await Task.sleep(for: .milliseconds(20)) }
+            return (s, name)
+        }
+        let late = Task { try await pool.acquire(scheme: "https", host: "h2.test", port: 443) }
+        await eventually("it is on its way") { isDialing.value }
+        pool.close()
+        mayGoOn.value = true
+        let result = await late.result
+        XCTAssertThrowsError(try result.get())
+        await eventually("nothing stays open") { peers.channels.isEmpty }
+    }
+
+    /// Of several requests at once only one may have a connection that serves them one by one.
+    func testRequestsAtOnceToAServerOfHTTP1() async throws {
+        let engine = self.engine!, port = plainPort, dialed = Guarded(0)
+        let pool = ServerPool { _, _, _, _ in
+            dialed.withLock { $0 += 1 }
+            try await Task.sleep(for: .milliseconds(100))
+            return (try await engine.upstream.connect(host: "127.0.0.1", port: port, conditions: nil), "http/1.1")
+        }
+        let servers = try await withThrowingTaskGroup(of: ObjectIdentifier.self) { g in
+            for _ in 0..<5 { g.addTask { let server = try await pool.acquire(scheme: "https", host: "web.test", port: 443); return ObjectIdentifier(try XCTUnwrap(server as? HTTP1Server).stream) } }
+            return try await g.reduce(into: Set()) { $0.insert($1) }
+        }
+        XCTAssertEqual(dialed.value, 5)
+        XCTAssertEqual(servers.count, 5)
+        pool.close()
+    }
+
+    // MARK: Answers that come before the end of the request
+
+    /// `late` bytes of the body have reached the server.
+    private func late() async throws -> Int {
+        let state = try await seen(), n = try XCTUnwrap(state.range(of: #"(?<="late": )\d+"#, options: .regularExpression))
+        return Int(state[n])!
+    }
+
+    func testAServerThatAnswersFirstGetsTheWholeBody() async throws {
+        let s = try await connect(), piece = Data(repeating: 120, count: 50_000)
+        for expects in [false, true] {
+            // With "Connection: close" a client that was told to go on would stop.
+            try await s.write("POST http://web.test/answer-first HTTP/1.1\r\nHost: web.test\r\nContent-Length: 400000\r\n\(expects ? "Expect: 100-continue\r\n" : "")\r\n")
+            let r = String(decoding: await read(s, until: "ok"), as: UTF8.self)
+            XCTAssertTrue(r.hasPrefix("HTTP/1.1 \(expects ? 100 : 200)") && r.contains(" 200 ") && !r.contains("close"), r)
+            for _ in 0..<8 { try await s.write(piece); try await Task.sleep(for: .milliseconds(100)) }
+            try await s.write("GET http://web.test/next HTTP/1.1\r\nHost: web.test\r\n\r\n")
+            let next = String(decoding: await read(s, until: "GET /next"), as: UTF8.self)
+            XCTAssertTrue(next.hasSuffix("GET /next"), next)
+            try await eventually("all of it is there") { try await late() == 400_000 }
+        }
+        s.close()
+        try await eventually("both are recorded whole") { try recorded().filter { $0.target == "/answer-first" && $0.request.bodySize == 400_000 }.count == 2 }
+        // Over HTTP/2.
+        let c = try await connectHTTP2(), x = try await c.exchange()
+        try await x.send(RequestHead(method: "POST", target: "/answer-first", headers: []), scheme: "https", authority: "h2.test", length: nil, hasBody: true)
+        let answer = try await text(within(10) { try await x.response { _ in } }.1)
+        XCTAssertEqual(answer, "ok")
+        for _ in 0..<8 { try await x.body(piece); try await Task.sleep(for: .milliseconds(100)) }
+        try await x.end(trailers: [])
+        await eventually("all of it is there") { peers.got == 400_000 }
+        c.stream.close()
+    }
+
+    func testNobodyWaitsForTheRestForGood() async throws {
+        // The server reads no more: the client still gets rid of its body.
+        let s = try await connect(), url = saying("HTTP/1.1 413 No\r\nContent-Length: 2\r\n\r\nno", now: true)
+        let refused = try await request(s, "POST", url, body: String(repeating: "x", count: 8_000_000), until: "no")
+        XCTAssertTrue(refused.hasPrefix("HTTP/1.1 413"), refused)
+        let next = try await request(s, "GET", "http://web.test/a", until: "GET /a")
+        XCTAssertTrue(next.hasPrefix("HTTP/1.1 200"), next)
+        s.close()
+        // The client leaves, or stays and sends no more.
+        for leaves in [true, false] {
+            let t = try await connect()
+            defer { t.close() }
+            try await t.write("POST http://web.test/answer-first HTTP/1.1\r\nHost: web.test\r\nContent-Length: 400000\r\n\r\nabc")
+            _ = await read(t, until: "ok")
+            if leaves { t.close() }
+            try await eventually("it is over") { try recorded().filter { $0.target == "/answer-first" }.count == (leaves ? 1 : 2) }
+        }
+    }
+
+    func testAClientThatGivesUpBeforeTheAnswerIsGoneForTheServer() async throws {
+        LastWord.patience.withLock { $0 = .milliseconds(100) }
+        defer { LastWord.patience.withLock { $0 = .seconds(60) } }
+        let s = try await connect()
+        // On a connection used before, too: nothing may be asked again.
+        _ = try await request(s, "GET", "http://web.test/a", until: "GET /a")
+        try await s.write("GET http://web.test/waits HTTP/1.1\r\nHost: web.test\r\n\r\n")
+        try await eventually("the server has it") { try await seen().contains(#""open": 1"#) }
+        s.close()
+        try await eventually("the server knows") { try await seen().contains(#""open": 0"#) }
+        try await eventually("it is recorded") { try recorded().contains { $0.target == "/waits" && $0.error == "the client hung up before the answer" } }
+        XCTAssertEqual(try recorded().filter { $0.target == "/waits" }.count, 1)
+    }
+
+    func testAClientThatEndedItsSideGetsItsAnswer() async throws {
+        let s = try await connect()
+        try await s.write("GET \(saying("", "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nla", "te")) HTTP/1.1\r\nHost: web.test\r\n\r\n")
+        await s.finish()
+        let r = String(decoding: await read(s, until: "late"), as: UTF8.self)
+        XCTAssertTrue(r.hasPrefix("HTTP/1.1 200") && r.hasSuffix("late"), r)
+        s.close()
+    }
+
+    // MARK: Apps with a proxy of their own
+
+    private func throughAppsProxy(_ target: String) async throws -> ByteStream {
+        engine.upstream.addresses["proxy.test:3128"] = ("127.0.0.1", plainPort)
+        let s = try await socks(Data([3, 10]) + Data("proxy.test".utf8) + Data([12, 56]))
+        let who = try await request(s, "CONNECT", target, until: "\r\n\r\n")
+        XCTAssertTrue(who.hasPrefix("HTTP/1.1 407"), who)
+        try await s.write("CONNECT \(target) HTTP/1.1\r\nHost: \(target)\r\nProxy-Authorization: Basic eDp5\r\n\r\n")
+        let yes = String(decoding: await read(s, until: "\r\n\r\n"), as: UTF8.self)
+        XCTAssertEqual(yes, "HTTP/1.1 200 Yes\r\n\r\n")
+        return s
+    }
+
+    func testATunnelThroughTheAppsOwnProxyIsRead() async throws {
+        let port = try XCTUnwrap(engine.upstream.addresses["h2.test:443"]).port, s = try await throughAppsProxy("h2.test:\(port)")
+        let name = try await engine.upstream.startTLS(s, host: "h2.test", protocols: ["h2"], insecure: true), c = try await HTTP2Connection.start(on: s)
+        XCTAssertEqual(name, "h2")
+        let answer = try await text(send(c, "/inside").body)
+        XCTAssertEqual(answer, "ok")
+        c.stream.close()
+        try await eventually("all are recorded") { try recorded().count == 3 }
+        XCTAssertEqual(try recorded().map { "\($0.method) \($0.status ?? 0) \($0.host) \($0.target)" },
+                       ["CONNECT 407 proxy.test h2.test:\(port)", "CONNECT 200 proxy.test h2.test:\(port)", "GET 200 h2.test /inside"])
+        XCTAssertEqual(try recorded().last?.interception, .decrypted)
+        await eventually("nothing stays open") { peers.channels.isEmpty }
+    }
+
+    /// The server ends the connection after each answer: the next one must go through the proxy again.
+    func testMoreConnectionsGoThroughTheAppsOwnProxy() async throws {
+        let target = "web.test:\(plainPort)", s = try await throughAppsProxy(target)
+        for _ in 0..<2 {
+            let r = try await request(s, "GET", "/silent", until: "ok")
+            XCTAssertTrue(r.hasPrefix("HTTP/1.1 200"), r)
+            try await Task.sleep(for: .milliseconds(300))
+        }
+        s.close()
+        let state = try await seen()
+        XCTAssertEqual(state.components(separatedBy: target).count - 1, 2, state)
+    }
+
+    func testAnExcludedHostStaysUnreadInATunnel() async throws {
+        try await start { $0.scope.excludeHosts = ["h2.test"] }
+        let port = try XCTUnwrap(engine.upstream.addresses["h2.test:443"]).port, s = try await throughAppsProxy("h2.test:\(port)"), shown = Guarded<[UInt8]>([])
+        _ = try await s.startTLSClient(NIOSSLContext(configuration: .makeClientConfiguration()), host: "h2.test") { certificates, promise in
+            shown.value = (try? certificates.first?.toDERBytes()) ?? []
+            promise.succeed(.certificateVerified)
+        }
+        let certificate = try XCTUnwrap(SecCertificateCreateWithData(nil, Data(shown.value) as CFData))
+        XCTAssertEqual((SecCertificateCopyNormalizedIssuerSequence(certificate) as Data?).map { String(decoding: $0, as: UTF8.self).lowercased().contains("inspector ca") }, false, "the server's own")
+        s.close()
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(try recorded().map(\.method), ["CONNECT", "CONNECT"])
     }
 
     // MARK: Connections that turn to something else
@@ -886,6 +1140,27 @@ final class RelayTests: XCTestCase {
         s.close()
     }
 
+    /// Recorded as they were passed on: the length belongs to the new body, not to the old one.
+    func testTheRecordedLengthIsThatOfTheChangedBody() async throws {
+        let s = try await connect()
+        try await start([.setBody("a longer body than before")], side: .response)
+        let changed = try await request(s, "GET", "http://web.test/a", until: "than before")
+        XCTAssertTrue(changed.contains("Content-Length: 25"), changed)
+        try await start([.setBody("seven b")])
+        try await s.write("POST http://web.test/up HTTP/1.1\r\nHost: web.test\r\nContent-Length: 3\r\n\r\nabc")
+        _ = await read(s, until: "\r\n\r\n")
+        try await start([.respond(status: 200, contentType: "text/plain", body: "STUB")])
+        _ = try await request(s, "GET", "http://web.test/b", until: "STUB")
+        s.close()
+        try await eventually("all are recorded") { try recorded().filter(\.isFinished).count == 3 }
+        let all = try recorded()
+        XCTAssertEqual(all[0].response.headers.first("Content-Length"), "25")
+        XCTAssertNotEqual(all[0].originalResponse?.headers.first("Content-Length"), "25", "what the server said stays")
+        XCTAssertEqual(all[1].request.headers.first("Content-Length"), "7")
+        XCTAssertEqual(all[1].originalRequest?.headers.first("Content-Length"), "3")
+        XCTAssertEqual(all[2].response.headers.first("Content-Length"), "4")
+    }
+
     func testBodiesEmptiedOverHTTP2() async throws {
         let c = try await connectHTTP2()
         try await start([.setBody("")], side: .response)
@@ -953,6 +1228,25 @@ final class RelayTests: XCTestCase {
         let state = try await seen()
         XCTAssertEqual(state.components(separatedBy: "/cut").count - 1, 1, state)
         s.close()
+    }
+
+    func testABodyNobodyCanDecodeIsNotChangedInItsMiddle() async throws {
+        let s = try await connect(), packed = "(packed hello)"
+        defer { s.close() }
+        for (action, body) in [(RuleAction.replaceInBody(find: "hello", with: "HI", regex: false), packed), (.setJSON(path: "a", value: "1"), packed), (.setBody("new"), "new")] {
+            try await start([action])
+            try await s.write("POST http://web.test/x HTTP/1.1\r\nHost: web.test\r\nContent-Encoding: zstd\r\nContent-Length: \(packed.utf8.count)\r\n\r\n\(packed)")
+            let r = String(decoding: await read(s, until: body), as: UTF8.self)
+            XCTAssertTrue(r.hasSuffix("POST /x " + body), r)
+            try await eventually("it is recorded") { try recorded().last?.isFinished == true }
+            let isNew = body == "new", e = try XCTUnwrap(try recorded().last)
+            XCTAssertEqual(e.request.headers.first("Content-Encoding"), isNew ? nil : "zstd")
+            XCTAssertEqual(e.note, isNew ? nil : "Rule “r”: no body that can be decoded in the request")
+        }
+        // Of an answer.
+        try await start([.replaceInBody(find: "hello", with: "HI", regex: false)], side: .response)
+        let r = try await request(s, "GET", saying("HTTP/1.1 200 OK\r\nContent-Encoding: zstd\r\nContent-Length: 14\r\n\r\n" + packed), until: ")")
+        XCTAssertTrue(r.contains("Content-Encoding: zstd\r\n") && r.hasSuffix(packed), r)
     }
 
     func testARuleAboutTheSizeOfABody() async throws {
@@ -1180,6 +1474,9 @@ final class RelayTests: XCTestCase {
         let e = try XCTUnwrap(recorded().first)
         XCTAssertEqual(store.frames(e.id).filter(\.fromClient).map(\.kind), ["text", "original", "text", "dropped", "text"])
         XCTAssertTrue(e.note?.contains("1 changed") ?? false, e.note ?? "")
+        // The bytes that came, with the head and the mask of each frame. The server sends back what it got.
+        XCTAssertEqual(e.response.bodySize, ["from yo@ili.net", "edited", "after"].reduce(0) { $0 + $1.utf8.count + 6 })
+        XCTAssertGreaterThan(e.request.bodySize, e.response.bodySize)
     }
 
     func testRulesChangeWebSocketMessagesFromEitherSide() async throws {

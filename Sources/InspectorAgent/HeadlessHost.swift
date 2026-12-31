@@ -78,7 +78,11 @@ public final class HeadlessHost: AgentHost {
         try await mine.value
     }
 
-    public func setCapture(_ on: Bool) async throws { try await inTurn { [self] in try await on ? start() : stop() } }
+    public private(set) var stops = 0
+    public func setCapture(_ on: Bool) async throws {
+        if !on { stops += 1 }
+        try await inTurn { [self] in try await on ? start() : stop() }
+    }
 
     private func start() async throws {
         guard let engine, !isCapturing else { return }

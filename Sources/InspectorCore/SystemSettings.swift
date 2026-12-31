@@ -31,12 +31,20 @@ public enum SystemProxy {
         public var authenticated: Bool?
         func leads(to s: Setting) -> Bool { (enabled, server, port) == (s.enabled, s.server, s.port) }
     }
+    public struct Automatic: Codable, Hashable, Sendable {
+        /// A script tells the proxy (PAC).
+        public var script = false
+        /// The network tells where that script is.
+        public var discovery = false
+    }
     public struct Service: Codable, Hashable, Sendable {
         public var name: String
         public var web: Setting
         public var secure: Setting
         /// Everything that is not web traffic. Nil in a file of an older version, which did not change it.
         public var socks: Setting?
+        /// The automatic settings that were on: apps ask them first, and a script that answers "direct" leads past us. Nil in a file of an older version.
+        public var automatic: Automatic?
         /// The port we put there, to know our setting by. Nil in a file of an older version.
         public var ours: Int?
         /// Our own address, switched off, is what an earlier version left behind, not a wish of the user.
@@ -74,11 +82,19 @@ public enum SystemProxy {
     public static func read() throws -> [Service] {
         try services(run(["-listallnetworkservices"])).map { name in
             Service(name: name, web: parse(try run(["-getwebproxy", name])),
-                    secure: parse(try run(["-getsecurewebproxy", name])), socks: try readSOCKS(name))
+                    secure: parse(try run(["-getsecurewebproxy", name])), socks: try readSOCKS(name), automatic: try readAutomatic(name))
         }
     }
 
     private static func readSOCKS(_ name: String) throws -> Setting { parse(try run(["-getsocksfirewallproxy", name])) }
+
+    private static func readAutomatic(_ name: String) throws -> Automatic {
+        Automatic(script: parse(try run(["-getautoproxyurl", name])).enabled, discovery: try run(["-getproxyautodiscovery", name]).contains(": On"))
+    }
+    /// Only what was on is touched.
+    static func commands(_ name: String, automatic: Automatic?, on: Bool) -> [[String]] {
+        (automatic?.script == true ? [["-setautoproxystate", name, on ? "on" : "off"]] : []) + (automatic?.discovery == true ? [["-setproxyautodiscovery", name, on ? "on" : "off"]] : [])
+    }
 
     static func commands(_ name: String, web: Setting, secure: Setting, socks: Setting? = nil) -> [[String]] {
         var out: [[String]] = []
@@ -160,12 +176,13 @@ public enum SystemProxy {
         let there = Set(try run(["-listallnetworkservices"]).split(separator: "\n").dropFirst().map { String($0.hasPrefix("*") ? $0.dropFirst() : $0) })
         for i in saved.indices {
             if saved[i].socks == nil, there.contains(saved[i].name) { saved[i].socks = try readSOCKS(saved[i].name) }
+            if saved[i].automatic == nil, there.contains(saved[i].name) { saved[i].automatic = try readAutomatic(saved[i].name) }
             saved[i].ours = port
         }
         try JSONEncoder().encode(saved).write(to: backup, options: .atomic)
         let ours = Setting(enabled: true, server: "127.0.0.1", port: port)
         for s in saved where there.contains(s.name) {
-            for c in commands(s.name, web: ours, secure: ours, socks: ours) { _ = try run(c) }
+            for c in commands(s.name, web: ours, secure: ours, socks: ours) + commands(s.name, automatic: s.automatic, on: false) { _ = try run(c) }
         }
     }
 
@@ -181,7 +198,7 @@ public enum SystemProxy {
         let saved = try JSONDecoder().decode([Service].self, from: Data(contentsOf: backup))
         for s in saved {
             // A service may have been removed meanwhile.
-            for c in commands(s.name, web: s.web, secure: s.secure, socks: s.socks) { _ = try? run(c) }
+            for c in commands(s.name, web: s.web, secure: s.secure, socks: s.socks) + commands(s.name, automatic: s.automatic, on: true) { _ = try? run(c) }
         }
         // Another local proxy may be there: one the user had before, or one of a service that came meanwhile.
         let current = try read()
@@ -190,6 +207,11 @@ public enum SystemProxy {
             return now.all.contains { s in isLocal(s) && (before.map { !$0.all.contains(where: s.leads) } ?? saved.first?.ours.map { $0 == s.port } ?? true) }
         }
         if let left { throw StoreError("The proxy setting of “\(left.name)” could not be put back. Turn it off in System Settings → Network → Details → Proxies.") }
+        let notAutomatic = current.first { now in
+            guard let was = saved.first(where: { $0.name == now.name })?.automatic, let now = now.automatic else { return false }
+            return was.script && !now.script || was.discovery && !now.discovery
+        }
+        if let notAutomatic { throw StoreError("The automatic proxy setting of “\(notAutomatic.name)” could not be put back. Turn it on in System Settings → Network → Details → Proxies.") }
         try FileManager.default.removeItem(at: backup)
         // The password cannot be read, so it cannot be put back: whether macOS has kept it shows only now.
         let locked = saved.filter { s in

@@ -554,4 +554,53 @@ final class SessionStoreTests: XCTestCase {
             XCTAssertEqual(action.needsBody(.request), after.body != r.body, action.label)
         }
     }
+
+    func testNothingIsDeletedWhileTheSessionIsBeingSaved() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ti-keep-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = try SessionStore(url: folder.appendingPathComponent("a.tisession")), e = makeExchange()
+        defer { store.close() }
+        try store.record(e, [.init(side: .response, data: Data("body".utf8))])
+        try store.keepOpen {
+            XCTAssertThrowsError(try store.delete([e.id]))
+            XCTAssertThrowsError(try store.deleteAll())
+            XCTAssertEqual(store.rawBody(e.id, .response), Data("body".utf8))
+        }
+        try store.deleteAll()
+        XCTAssertTrue(try store.isEmpty)
+        try store.record(e, [])
+        try store.delete([e.id])
+        XCTAssertTrue(try store.isEmpty)
+        XCTAssertNoThrow(try store.keepOpen {})
+    }
+
+    func testASpareCommaIsNoJSON() {
+        func set(_ value: String) -> String? { JSONPath.set(Data(#"{"x":0}"#.utf8), path: "x", to: value).map { String(decoding: $0, as: UTF8.self) } }
+        XCTAssertEqual(set("[1,]"), #"{"x":"[1,]"}"#)
+        XCTAssertEqual(set("{\"a\":1, }"), #"{"x":"{\"a\":1, }"}"#)
+        for good in ["[1,2]", #"[",]"]"#, #"{"a":[],"b":"\",}"}"#, "[]", "5"] { XCTAssertEqual(set(good), "{\"x\":\(good)}") }
+    }
+
+    func testManyFilesOfOneName() {
+        var names = UniqueNames()
+        let start = Date(), all = (0..<5000).map { _ in names.next("Image.jpg") }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 5)
+        XCTAssertEqual(Set(all).count, 5000)
+        XCTAssertEqual(Array(all.prefix(3)), ["Image.jpg", "Image 2.jpg", "Image 3.jpg"])
+        XCTAssertEqual(names.next("image 3.jpg"), "image 3 2.jpg")
+    }
+
+    func testDataAddressesOfAHARAreNoTraffic() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ti-har-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let har = folder.appendingPathComponent("a.har")
+        let entries = ["data:image/png;base64,AAAA", "https://a.test/x"].map { "{\"request\":{\"method\":\"GET\",\"url\":\"\($0)\"},\"response\":{\"status\":200}}" }
+        try Data("{\"log\":{\"entries\":[\(entries.joined(separator: ","))]}}".utf8).write(to: har)
+        let store = try SessionStore(url: folder.appendingPathComponent("a.tisession"))
+        defer { store.close() }
+        XCTAssertEqual(try HARImporter.load(har, into: store), 1)
+        XCTAssertEqual(try store.exchanges().map(\.host), ["a.test"])
+    }
 }

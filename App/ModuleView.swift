@@ -67,7 +67,7 @@ struct ModuleView: View {
                 Button(module.isRunning ? "Stop" : "Start", systemImage: module.isRunning ? "stop.fill" : "play.fill") { toggle() }
                     .disabled(isBusy || !module.isRunning && options.contains { $0.choices.isEmpty })
                 ForEach(options) { o in
-                    Picker(o.label, selection: Binding(get: { chosen[o.id] ?? o.standard }, set: { chosen[o.id] = $0 })) {
+                    Picker(o.label, selection: Binding(get: { (module.isRunning ? module.started[o.id] : nil) ?? chosen[o.id] ?? o.standard }, set: { chosen[o.id] = $0 })) {
                         ForEach(o.choices, id: \.self) { Text($0.replacingOccurrences(of: "/dev/cu.", with: "")).tag($0) }
                     }.fixedSize().disabled(module.isRunning)
                 }
@@ -88,7 +88,7 @@ struct ModuleView: View {
     private func table(_ records: [ModuleRecord]) -> some View {
         ScrollViewReader { proxy in
             Table(records, selection: $selection) {
-                TableColumn("Time") { Text($0.at.formatted(.dateTime.hour().minute().second().secondFraction(.fractional(3)))).monospacedDigit() }.width(min: 80, ideal: 115, max: 140)
+                TableColumn("Time") { Text($0.at.formatted(.dateTime.hour().minute().second().secondFraction(.fractional(3)))).monospacedDigit() }.width(min: 80, ideal: 130, max: 160)
                 TableColumn("") { r in
                     if r.direction != .none { Image(systemName: r.direction == .incoming ? "arrow.down" : "arrow.up").foregroundStyle(r.direction == .incoming ? .blue : .orange).help(r.direction == .incoming ? "Received" : "Sent") }
                 }.width(18)

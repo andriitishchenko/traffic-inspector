@@ -3,6 +3,65 @@ import InspectorCore
 import NIOCore
 import NIOPosix
 
+/// The UDP port of a VPN server. One datagram that cannot leave, as when the network is away for a moment, makes the library close the
+/// socket: it is opened again, on the same port, until `close`. Everything runs on one event loop.
+final class UDPPort: @unchecked Sendable {
+    /// Between closing and opening again, and between tries.
+    private static let pause = TimeAmount.milliseconds(500)
+
+    private final class Receiver: ChannelInboundHandler, Sendable {
+        typealias InboundIn = AddressedEnvelope<ByteBuffer>
+        let port: UDPPort
+        init(_ port: UDPPort) { self.port = port }
+        func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+            let e = unwrapInboundIn(data)
+            guard ProxyIngress.isLocalNetwork(e.remoteAddress.ipAddress) else { return }
+            port.receive(Data(e.data.readableBytesView), e.remoteAddress, port)
+        }
+    }
+
+    private let loop: EventLoop, capacity: Int
+    private let receive: @Sendable (Data, SocketAddress, UDPPort) -> Void
+    /// The port that is really open, once it is.
+    private(set) var number: Int
+    private(set) var channel: Channel?
+    private var opening: EventLoopFuture<Void>?, isClosed = false
+
+    init(_ number: Int, loop: EventLoop, capacity: Int, receive: @escaping @Sendable (Data, SocketAddress, UDPPort) -> Void) {
+        self.number = number; self.loop = loop; self.capacity = capacity; self.receive = receive
+    }
+
+    func open() async throws { try await loop.flatSubmit { self.bind() }.get() }
+
+    private func bind() -> EventLoopFuture<Void> {
+        let made = DatagramBootstrap(group: loop).channelOption(.recvAllocator, value: FixedSizeRecvByteBufferAllocator(capacity: capacity))
+            .channelInitializer { channel in channel.eventLoop.makeCompletedFuture { try channel.pipeline.syncOperations.addHandler(Receiver(self)) } }
+            .bind(host: "0.0.0.0", port: number).map { c in
+                self.channel = c
+                if self.number == 0 { self.number = c.localAddress?.port ?? 0 }
+                c.closeFuture.whenComplete { _ in self.reopen() }
+            }
+        opening = made
+        return made
+    }
+
+    private func reopen() {
+        guard !isClosed else { return }
+        loop.scheduleTask(in: Self.pause) { if !self.isClosed { self.bind().whenFailure { _ in self.reopen() } } }
+    }
+
+    /// The port is free afterwards, also when it was just being opened again.
+    func close() async {
+        try? await loop.flatSubmit { () -> EventLoopFuture<Void> in
+            self.isClosed = true
+            let none = self.loop.makeSucceededVoidFuture()
+            return (self.opening ?? none).flatMap { self.channel?.close() ?? none }
+        }.get()
+    }
+
+    func send(_ d: Data, to address: SocketAddress) { channel?.writeAndFlush(AddressedEnvelope(remoteAddress: address, data: ByteBuffer(bytes: d)), promise: nil) }
+}
+
 /// The VPN server for the clients built into iOS, macOS and Android: IKEv2 with a secret per device, packets always inside UDP.
 /// Any number of devices at a time, each with a `TunnelNetwork` of its own. Everything runs on one event loop.
 final class VPNServer: @unchecked Sendable {
@@ -25,26 +84,15 @@ final class VPNServer: @unchecked Sendable {
         var associations: [Association]
         /// The first exchange, which the proof of the secret covers.
         let request: Data, reply: Data, theirNonce: Data, ownNonce: Data
-        var address: SocketAddress, channel: Channel
+        var address: SocketAddress, port: UDPPort
         var device: VPNDevice?
         var children: [ESPAssociation] = []
         var network: TunnelNetwork?
         var heard = NIODeadline.now()
-        init(_ a: Association, request: Data, reply: Data, theirNonce: Data, ownNonce: Data, address: SocketAddress, channel: Channel) {
+        init(_ a: Association, request: Data, reply: Data, theirNonce: Data, ownNonce: Data, address: SocketAddress, port: UDPPort) {
             associations = [a]
             self.request = request; self.reply = reply; self.theirNonce = theirNonce; self.ownNonce = ownNonce
-            self.address = address; self.channel = channel
-        }
-    }
-
-    private final class Receiver: ChannelInboundHandler, Sendable {
-        typealias InboundIn = AddressedEnvelope<ByteBuffer>
-        let body: @Sendable (Data, SocketAddress, Channel) -> Void
-        init(_ body: @escaping @Sendable (Data, SocketAddress, Channel) -> Void) { self.body = body }
-        func channelRead(context: ChannelHandlerContext, data: NIOAny) {
-            let e = unwrapInboundIn(data)
-            guard ProxyIngress.isLocalNetwork(e.remoteAddress.ipAddress) else { return }
-            body(Data(e.data.readableBytesView), e.remoteAddress, context.channel)
+            self.address = address; self.port = port
         }
     }
 
@@ -52,7 +100,7 @@ final class VPNServer: @unchecked Sendable {
     private let handler: ConnectionHandler
     private let devices: VPNDevices
     private let wanted: (ike: Int, nat: Int)
-    private var ike: Channel?, nat: Channel?
+    private(set) var ike: UDPPort?, nat: UDPPort?
     private var watch: RepeatedTask?
     /// By our own SPI.
     private var sessions: [Data: Session] = [:]
@@ -68,27 +116,26 @@ final class VPNServer: @unchecked Sendable {
         wanted = ports
     }
 
-    var localPorts: (ike: Int, nat: Int) { (ike?.localAddress?.port ?? 0, nat?.localAddress?.port ?? 0) }
+    var localPorts: (ike: Int, nat: Int) { (ike?.number ?? 0, nat?.number ?? 0) }
 
     func start() async throws {
-        func bind(_ port: Int, _ body: @escaping @Sendable (Data, SocketAddress, Channel) -> Void) async throws -> Channel {
-            let receiver = Receiver(body)
+        func bind(_ port: Int, _ body: @escaping @Sendable (Data, SocketAddress, UDPPort) -> Void) async throws -> UDPPort {
+            let made = UDPPort(port, loop: loop, capacity: 4096, receive: body)
             do {
-                return try await DatagramBootstrap(group: loop).channelOption(.recvAllocator, value: FixedSizeRecvByteBufferAllocator(capacity: 4096))
-                    .channelInitializer { channel in channel.eventLoop.makeCompletedFuture { try channel.pipeline.syncOperations.addHandler(receiver) } }
-                    .bind(host: "0.0.0.0", port: port).get()
+                try await made.open()
+                return made
             } catch let error as IOError where error.errnoCode == EADDRINUSE {
                 throw EngineError("The VPN needs UDP port \(port), which another program uses, perhaps another VPN.")
             }
         }
-        ike = try await bind(wanted.ike) { [weak self] d, from, channel in self?.message(d, from, channel) }
+        ike = try await bind(wanted.ike) { [weak self] d, from, port in self?.message(d, from, port) }
         do {
-            nat = try await bind(wanted.nat) { [weak self] d, from, channel in
+            nat = try await bind(wanted.nat) { [weak self] d, from, port in
                 // Four zero bytes: a message about keys. One byte: only to keep the way open. Everything else is a packet.
                 guard d.count >= 8 else { return }
-                if d.prefix(4).allSatisfy({ $0 == 0 }) { self?.message(Data(d[4...]), from, channel) } else { self?.packet(d, from) }
+                if d.prefix(4).allSatisfy({ $0 == 0 }) { self?.message(Data(d[4...]), from, port) } else { self?.packet(d, from) }
             }
-        } catch { try? await ike?.close(); throw error }
+        } catch { await ike?.close(); throw error }
         watch = loop.scheduleRepeatedTask(initialDelay: .seconds(30), delay: .seconds(30)) { [weak self] _ in self?.markSilent() }
         devices.onRemoved = { [weak self] id in
             guard let self else { return }
@@ -101,46 +148,46 @@ final class VPNServer: @unchecked Sendable {
         devices.onRemoved = nil
         watch?.cancel()
         try? await loop.submit { self.sessions.values.forEach { self.end($0, tell: true) } }.get()
-        try? await ike?.close()
-        try? await nat?.close()
+        await ike?.close()
+        await nat?.close()
     }
 
     // MARK: Messages about keys
 
-    private func transmit(_ d: Data, _ to: SocketAddress, _ channel: Channel) {
-        channel.writeAndFlush(AddressedEnvelope(remoteAddress: to, data: ByteBuffer(bytes: (channel === nat ? Data(count: 4) : Data()) + d)), promise: nil)
+    private func transmit(_ d: Data, _ to: SocketAddress, _ port: UDPPort) {
+        port.send((port === nat ? Data(count: 4) : Data()) + d, to: to)
     }
 
-    private func message(_ m: Data, _ from: SocketAddress, _ channel: Channel) {
+    private func message(_ m: Data, _ from: SocketAddress, _ port: UDPPort) {
         guard let header = IKEHeader(m) else { return }
         if header.exchange == 34 {
             guard !header.isResponse, header.id == 0 else { return }
-            return begin(m, header, from, channel)
+            return begin(m, header, from, port)
         }
         // Answers can only be to our farewell.
         guard !header.isResponse, let session = sessions[header.responder], let a = session.associations.first(where: { $0.own == header.responder }), a.theirs == header.initiator else { return }
         if let last = a.last, last.id == header.id {
             // Sent again, because our answer was lost, perhaps with the way to it: it goes to where the question came from (RFC 7296, 2.11).
             // Anybody could have copied the question, so the device's packets still go where they went.
-            if (try? a.keys.open(header, m)) != nil { transmit(last.reply, from, channel) }
+            if (try? a.keys.open(header, m)) != nil { transmit(last.reply, from, port) }
             return
         }
         guard header.id == a.expected, let payloads = try? a.keys.open(header, m) else { return }
-        heard(session, from, channel)
+        heard(session, from, port)
         let (reply, after) = answer(session, a, header, payloads)
         let h = IKEHeader(initiator: a.theirs, responder: a.own, exchange: header.exchange, flags: 0x20, id: header.id)
         guard let sealed = try? a.keys.seal(h, reply) else { return }
         a.last = (header.id, sealed)
         a.expected += 1
-        transmit(sealed, from, channel)
+        transmit(sealed, from, port)
         after?()
     }
 
     private static func random(_ n: Int) -> Data { Data((0..<n).map { _ in UInt8.random(in: 0...255) }) }
 
     /// IKE_SA_INIT: agreement on keys, with nobody known yet.
-    private func begin(_ m: Data, _ header: IKEHeader, _ from: SocketAddress, _ channel: Channel) {
-        if let same = sessions.values.first(where: { $0.device == nil && $0.request == m }) { return transmit(same.reply, from, channel) }
+    private func begin(_ m: Data, _ header: IKEHeader, _ from: SocketAddress, _ port: UDPPort) {
+        if let same = sessions.values.first(where: { $0.device == nil && $0.request == m }) { return transmit(same.reply, from, port) }
         guard sessions.values.filter({ $0.device == nil }).count < Self.halfOpenLimit, let payloads = try? IKEPayload.parse(first: header.first, Data(m[IKEHeader.size...])) else { return }
         func reply(_ own: Data, _ list: [IKEPayload]) -> Data {
             let body = IKEPayload.write(list)
@@ -150,12 +197,12 @@ final class VPNServer: @unchecked Sendable {
               let nonce = payloads.first(where: { $0.kind == IKEPayload.Kind.nonce })?.body, (16...256).contains(nonce.count), let offers = try? IKEProposal.parse(sa.body) else { return }
         let group = ke.body.be16(0)
         guard let choice = IKEProposal.choose(offers, proto: 1, spi: Data(), preferredGroup: group) else {
-            return transmit(reply(Data(count: 8), [.notify(IKENotify.noProposal)]), from, channel)
+            return transmit(reply(Data(count: 8), [.notify(IKENotify.noProposal)]), from, port)
         }
         guard choice.suite.group == group else {
             var wanted = Data()
             wanted.add16(choice.suite.group)
-            return transmit(reply(Data(count: 8), [.notify(IKENotify.invalidKE, wanted)]), from, channel)
+            return transmit(reply(Data(count: 8), [.notify(IKENotify.invalidKE, wanted)]), from, port)
         }
         guard let agreed = try? IKEGroup.agree(group, Data(ke.body[4...])) else { return }
         let own = Self.random(8), ownNonce = Self.random(32)
@@ -168,10 +215,10 @@ final class VPNServer: @unchecked Sendable {
         let seed = choice.suite.prf(nonce + ownNonce, agreed.secret)
         let a = Association(own: own, theirs: header.initiator, keys: IKEKeys(choice.suite, seed: seed, nonces: nonce + ownNonce, initiator: header.initiator, responder: own))
         a.expected = 1
-        let session = Session(a, request: m, reply: made, theirNonce: nonce, ownNonce: ownNonce, address: from, channel: channel)
+        let session = Session(a, request: m, reply: made, theirNonce: nonce, ownNonce: ownNonce, address: from, port: port)
         sessions[own] = session
         loop.scheduleTask(in: .seconds(30)) { [weak self] in if session.device == nil { self?.end(session, tell: false) } }
-        transmit(made, from, channel)
+        transmit(made, from, port)
     }
 
     /// The answer to a protected message, and what to do once it is sent.
@@ -348,7 +395,7 @@ final class VPNServer: @unchecked Sendable {
     private func end(_ session: Session, tell: Bool) {
         if tell, session.device != nil, let a = session.associations.last,
            let farewell = try? a.keys.seal(IKEHeader(initiator: a.theirs, responder: a.own, exchange: 37, flags: 0, id: 0), [IKEPayload(IKEPayload.Kind.delete, Data([1, 0, 0, 0]))]) {
-            transmit(farewell, session.address, session.channel)
+            transmit(farewell, session.address, session.port)
         }
         for a in session.associations { sessions[a.own] = nil }
         for c in session.children { children[c.ownSPI] = nil }
@@ -360,9 +407,9 @@ final class VPNServer: @unchecked Sendable {
     }
 
     /// Something genuine came from the device: that is where it is now.
-    private func heard(_ session: Session, _ from: SocketAddress, _ channel: Channel) {
+    private func heard(_ session: Session, _ from: SocketAddress, _ port: UDPPort) {
         session.address = from
-        session.channel = channel
+        session.port = port
         session.heard = .now()
         if let id = session.device?.id { devices.set(id, connected: true) }
     }
@@ -383,6 +430,6 @@ final class VPNServer: @unchecked Sendable {
 
     private func send(_ packet: Data, _ session: Session) {
         guard let nat, let last = session.children.indices.last, let sealed = session.children[last].seal(packet) else { return }
-        nat.writeAndFlush(AddressedEnvelope(remoteAddress: session.address, data: ByteBuffer(bytes: sealed)), promise: nil)
+        nat.send(sealed, to: session.address)
     }
 }

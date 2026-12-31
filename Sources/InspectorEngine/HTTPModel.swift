@@ -45,23 +45,29 @@ final class PatientBody: BodySource {
     init(_ body: BodySource) { self.body = body }
     var trailers: [Header] { body.trailers }
     var ended: Bool { coming.value == nil && body.ended }
+    /// The next piece is left too when the task that waits for it is cancelled.
     func next() async throws -> Data? {
+        guard await isReady(by: nil) else { throw CancellationError() }
         guard let piece = coming.withLock({ c in defer { c = nil }; return c }) else { return try await body.next() }
         return try await piece.value
     }
-    /// Whether `next` has something, or the end, before `deadline`.
-    func isReady(by deadline: ContinuousClock.Instant) async -> Bool {
+    /// Whether `next` has something, or the end, before `deadline` and before the task is cancelled.
+    func isReady(by deadline: ContinuousClock.Instant?) async -> Bool {
         let piece = coming.withLock { c in
             let task = c ?? Task { [body] in try await body.next() }
             c = task
             return task
         }
-        return await withCheckedContinuation { c in
-            let first = Guarded<CheckedContinuation<Bool, Never>?>(c)
-            let say: @Sendable (Bool) -> Void = { ready in first.withLock { f in defer { f = nil }; return f }?.resume(returning: ready) }
-            let limit = Task { try await Task.sleep(until: deadline, clock: .continuous); say(false) }
-            Task { _ = await piece.result; limit.cancel(); say(true) }
-        }
+        let first = Guarded<CheckedContinuation<Bool, Never>?>(nil)
+        let say: @Sendable (Bool) -> Void = { ready in first.withLock { f in defer { f = nil }; return f }?.resume(returning: ready) }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { c in
+                first.value = c
+                let limit = deadline.map { d in Task { try await Task.sleep(until: d, clock: .continuous); say(false) } }
+                Task { _ = await piece.result; limit?.cancel(); say(true) }
+                if Task.isCancelled { say(false) }
+            }
+        } onCancel: { say(false) }
     }
 }
 

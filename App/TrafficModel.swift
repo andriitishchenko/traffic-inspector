@@ -134,7 +134,8 @@ final class TrafficModel: Identifiable {
     func delete(_ ids: Set<UUID>) throws {
         try store.delete(Array(ids))
         exchanges.removeAll { ids.contains($0.id) }
-        positions = Dictionary(uniqueKeysWithValues: exchanges.enumerated().map { ($1.id, $0) })
+        // A damaged file may have one twice.
+        positions = Dictionary(exchanges.enumerated().map { ($1.id, $0) }) { $1 }
         selection.subtract(ids)
         rebuild()
     }

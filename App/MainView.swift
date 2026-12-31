@@ -103,7 +103,11 @@ struct MainView: View {
             .help("Opens the page of the project on Ko-fi")
         }
         // Keeps the rest at the right edge, which a flexible ToolbarSpacer does not do here.
-        ToolbarItem(placement: .principal) { Spacer() }
+        if #available(macOS 26, *) {
+            ToolbarItem(placement: .principal) { Spacer() }.sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .principal) { Spacer() }
+        }
         ToolbarItemGroup {
             Menu {
                 ForEach(model.profiles) { p in
@@ -251,4 +255,32 @@ struct CopyLine: View {
 
 enum Pasteboard {
     static func copy(_ s: String) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(s, forType: .string) }
+}
+
+/// A port the engine listens on. While it does, the number counts when it is finished: half of it is another port.
+struct PortField: View {
+    var title: String
+    @Binding var port: Int
+    @Environment(AppModel.self) private var model
+    @State private var text = ""
+    @FocusState private var focused: Bool
+
+    private var typed: Int? { Int(text.trimmingCharacters(in: .whitespaces)) }
+    private func show() { text = String(port) }
+    private func commit() {
+        if let typed, typed != port { port = typed }
+        show()
+    }
+
+    var body: some View {
+        TextField(title, text: $text).focused($focused)
+            .onAppear(perform: show)
+            .onChange(of: text) { if focused, !model.isCapturing, !model.isBusy, let typed, typed != port { port = typed } }
+            .onChange(of: port) { if !focused || typed != port { show() } }
+            // What was typed for one profile does not belong into the next.
+            .onChange(of: model.profile.id) { show() }
+            .onChange(of: focused) { if !focused { commit() } }
+            .onSubmit(commit)
+            .onDisappear { if focused { commit() } }
+    }
 }

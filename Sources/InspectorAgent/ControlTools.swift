@@ -36,17 +36,22 @@ extension AgentTools {
         switch a["action"]?.string {
         case "start":
             let before = (way: host.way, on: host.isCapturing)
+            var stops = host.stops
             if let w = a["way"]?.string {
                 guard let way = CaptureWay(rawValue: w) else { throw AgentError("way is one of \(CaptureWay.allCases.map(\.rawValue).joined(separator: ", "))") }
                 if way != host.way {
-                    if host.isCapturing { try await host.setCapture(false) }
+                    if host.isCapturing {
+                        stops += 1
+                        try await host.setCapture(false)
+                    }
                     host.way = way
                 }
             }
-            if !host.isCapturing {
+            // Stopped by somebody else while the way was being changed: the later wish counts.
+            if !host.isCapturing, host.stops == stops {
                 do { try await host.setCapture(true) } catch {
                     // The new way does not work: go on with the one that did.
-                    if host.way != before.way { host.way = before.way; if before.on { try? await host.setCapture(true) } }
+                    if host.way != before.way { host.way = before.way; if before.on, host.stops == stops { try? await host.setCapture(true) } }
                     throw error
                 }
             }
@@ -356,7 +361,8 @@ extension AgentTools {
         return .object(["held": .array(held), "hint": held.isEmpty ? offHint.map { .string($0) } : nil].compactMapValues { $0 })
     }
 
-    func resolveHeld(_ a: JSONValue) throws -> JSONValue {
+    func resolveHeld(_ given: JSONValue) throws -> JSONValue {
+        let a = Self.withoutNulls(given)
         let engine = try engine(), decision = a["decision"]?.string
         let changes = Set((a.object ?? [:]).keys).subtracting(["id", "decision"])
         if a["id"]?.string?.lowercased() == "all" {
@@ -406,7 +412,11 @@ extension AgentTools {
 
     // MARK: Network
 
-    func setNetwork(_ a: JSONValue) async throws -> JSONValue {
+    /// For those that look at which arguments there are: null means left out.
+    private static func withoutNulls(_ a: JSONValue) -> JSONValue { .object((a.object ?? [:]).filter { $0.value != .null }) }
+
+    func setNetwork(_ given: JSONValue) async throws -> JSONValue {
+        let a = Self.withoutNulls(given)
         var c = host.profile.conditions
         if let name = a["preset"]?.string {
             let scope = c.scope

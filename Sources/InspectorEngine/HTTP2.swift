@@ -169,6 +169,7 @@ enum HTTP2Headers {
     static var configuration: NIOHTTP2Handler.ConnectionConfiguration {
         var c = NIOHTTP2Handler.ConnectionConfiguration()
         c.initialSettings = settings
+        c.targetWindowSize = 16 << 20
         (c.controlFrameRateLimit.maximumCount, c.controlFrameRateLimit.windowLength) = flood
         c.maximumSequentialEmptyDataFrames = 1000
         // Long headers come in many frames; how long they may be is a setting of its own.
@@ -179,6 +180,8 @@ enum HTTP2Headers {
     }
     static var streams: NIOHTTP2Handler.StreamConfiguration {
         var c = NIOHTTP2Handler.StreamConfiguration()
+        // Of what is on the way or not read yet. Only so much comes in one round trip, and the library's own 64 KB make a distant server slow.
+        c.targetWindowSize = 4 << 20
         (c.streamResetFrameRateLimit.maximumCount, c.streamResetFrameRateLimit.windowLength) = flood
         (c.streamErrorRateLimit.maximumCount, c.streamErrorRateLimit.windowLength) = flood
         return c

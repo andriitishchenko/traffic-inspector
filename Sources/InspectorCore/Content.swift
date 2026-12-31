@@ -170,13 +170,30 @@ public enum TextDecoding {
     }
 
     public static func string(_ data: Data, contentType: String? = nil) -> String? {
-        if let charset = parameter("charset", in: contentType) {
-            let cf = CFStringConvertIANACharSetNameToEncoding(charset as CFString)
-            if cf != kCFStringEncodingInvalidId,
-               let s = String(data: data, encoding: .init(rawValue: CFStringConvertEncodingToNSStringEncoding(cf))) { return s }
-        }
+        if let encoding = encoding(contentType), let s = String(data: data, encoding: encoding) { return s }
         if let s = String(data: data, encoding: .utf8) { return looksLikeText(s) ? s : nil }
         return nil
+    }
+
+    /// The one the charset names, if it is known.
+    private static func encoding(_ contentType: String?) -> String.Encoding? {
+        guard let charset = parameter("charset", in: contentType) else { return nil }
+        let cf = CFStringConvertIANACharSetNameToEncoding(charset as CFString)
+        return cf == kCFStringEncodingInvalidId ? nil : .init(rawValue: CFStringConvertEncodingToNSStringEncoding(cf))
+    }
+
+    /// A body to be changed as text, in UTF-8. One that is UTF-8 already stays, whatever its header says: programs that read JSON do not look at that.
+    public static func utf8(_ body: Data, _ headers: [Header]) -> Data {
+        // UTF-16 without a byte order mark passes for UTF-8 with zeros.
+        guard body.contains(0) || String(data: body, encoding: .utf8) == nil, let encoding = encoding(headers.first("Content-Type")),
+              let text = String(data: body, encoding: encoding) else { return body }
+        return Data(text.utf8)
+    }
+    /// Puts in a body written as UTF-8. A charset that would make another text of it is corrected.
+    public static func replace(_ body: inout Data, _ headers: inout [Header], with new: Data) {
+        body = new
+        guard let type = headers.first("Content-Type"), let encoding = encoding(type), let text = String(data: new, encoding: .utf8), String(data: new, encoding: encoding) != text else { return }
+        headers.set("Content-Type", type.replacingOccurrences(of: #"(;\s*charset\s*=\s*)("[^"]*"|[^;\s]*)"#, with: "$1utf-8", options: [.regularExpression, .caseInsensitive]))
     }
 
     private static func looksLikeText(_ s: String) -> Bool {

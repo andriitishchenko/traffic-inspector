@@ -137,10 +137,13 @@ public final class ByteStream: @unchecked Sendable {
         channel.eventLoop.execute { [self] in
             do {
                 bridge.handshake = done
-                try channel.pipeline.syncOperations.addHandler(NIOSSLServerHandler(context: context), position: .before(bridge))
+                let handler = NIOSSLServerHandler(context: context)
+                try channel.pipeline.syncOperations.addHandler(handler, position: .before(bridge))
                 if !clientHello.isEmpty {
-                    channel.pipeline.fireChannelRead(ByteBuffer(bytes: clientHello))
-                    channel.pipeline.fireChannelReadComplete()
+                    // To this one alone: under it there may be TLS already, that of the app with its proxy.
+                    let place = try channel.pipeline.syncOperations.context(handler: handler)
+                    handler.channelRead(context: place, data: NIOAny(ByteBuffer(bytes: clientHello)))
+                    handler.channelReadComplete(context: place)
                 }
                 channel.read()
             } catch { bridge.failHandshake(error) }

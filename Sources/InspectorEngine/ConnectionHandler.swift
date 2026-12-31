@@ -19,10 +19,10 @@ struct ConnectionHandler: Sendable {
     /// `client` is positioned at the first byte meant for the server. `nameIsGuess`: the last name looked up for this address, which others may
     /// share. `isFixed`: the server is the user's choice, whatever the client asks for. Returns when the connection is over.
     func handle(_ client: ByteStream, source: TrafficSource, host: String, port: Int, address: String? = nil, losesPackets: Bool = false,
-                nameIsGuess: Bool = false, isFixed: Bool = false) async {
+                nameIsGuess: Bool = false, isFixed: Bool = false, through: (@Sendable () async throws -> ByteStream)? = nil) async {
         defer { client.close() }
         let byName = isFixed || !nameIsGuess && host.contains(where: \.isLetter) && !host.contains(":")
-        var context = ConnectionContext(source: source, losesPackets: losesPackets, byName: byName, isFixed: isFixed, address: address)
+        var context = ConnectionContext(source: source, losesPackets: losesPackets, byName: byName, isFixed: isFixed, address: address, through: through)
         do {
             // Decided for the process alone: nothing is read, so nothing can break.
             let first = services.settings().scope.decide(source: source, host: host, port: port)
@@ -137,6 +137,7 @@ struct ConnectionHandler: Sendable {
 
     /// `chosen`: a rule or the user's edit leads there, not the client. By name, and when that does not resolve, at the address the app had.
     private func dial(_ context: ConnectionContext, _ host: String, _ port: Int, _ address: String?, chosen: Bool = false) async throws -> ByteStream {
+        if !chosen, let through = context.through { return try await through() }
         var conditions = conditions(source: context.source, host: host, port: port)
         let mayUseMac = context.source.device == nil || context.isFixed
         if context.losesPackets { conditions?.lossPercent = 0 }
@@ -258,8 +259,31 @@ struct ConnectionHandler: Sendable {
 
     private func http1(_ session: HTTP1ClientSession, _ relay: HTTPExchangeRelay) async throws {
         try await session.run(relay: relay) { client, server, exchange, recorder, chain in
+            if exchange.method == "CONNECT" {
+                recorder.finish(exchange)
+                return await tunnel(client, server, exchange, relay)
+            }
             await WebSocketRelay.run(client: client, server: server, exchange: exchange, recorder: recorder, chain: chain)
         }
+    }
+
+    /// Inside a tunnel through the app's own proxy goes a connection like any other. Whatever has to be opened again goes through that proxy too.
+    private func tunnel(_ client: ByteStream, _ server: HTTP1Server, _ e: Exchange, _ relay: HTTPExchangeRelay) async {
+        guard let (host, port) = ProxyIngress.hostPort(e.target) else { return server.cancel() }
+        await server.stream.unread(server.reader.takeBuffered())
+        let first = Guarded<ByteStream?>(server.stream)
+        defer { first.value?.close() }
+        await handle(client, source: relay.context.source, host: host, port: port, losesPackets: relay.context.losesPackets, through: {
+            if let open = first.withLock({ f in defer { f = nil }; return f }) { return open }
+            let next = try await relay.pool.acquire(scheme: e.scheme, host: e.host, port: e.port, fresh: true, upgrades: true)
+            guard let next = next as? HTTP1Server else { throw EngineError("the app's proxy did not open the tunnel") }
+            do {
+                try await next.send(RequestHead(method: e.method, target: e.target, headers: e.request.headers), scheme: e.scheme, authority: e.target, length: nil, hasBody: false)
+                guard HTTP1.opensTunnel(e.method, try await next.response { _ in }.0.status) else { throw EngineError("the app's proxy did not open the tunnel") }
+            } catch { next.cancel(); throw error }
+            await next.stream.unread(next.reader.takeBuffered())
+            return next.stream
+        })
     }
 
     private func pool(_ context: ConnectionContext, host: String?, address: String?) -> ServerPool {

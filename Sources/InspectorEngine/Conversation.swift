@@ -25,6 +25,13 @@ enum ProtocolGuess {
         ["USER", "FEAT", "OPTS", "SYST", "HOST", "CLNT"].contains(String(decoding: d.prefix(16).prefix { $0 > 0x20 }, as: UTF8.self).uppercased())
     }
 
+    /// How long a MySQL client's wish for TLS is, when the handshake follows it at once: it does not wait for an answer.
+    static func tlsRequestOfMySQL(_ d: Data) -> Int? {
+        let b = [UInt8](d.prefix(36))
+        // A packet of 32 bytes, the second of the connection, with the flag for TLS.
+        return b.count == 36 && b[0..<4].elementsEqual([32, 0, 0, 1]) && b[5] & 0x08 != 0 && ClientHello.looksLikeTLS(d.dropFirst(36)) ? 36 : nil
+    }
+
     static func fromServer(_ d: Data, port: Int = 0) -> String? {
         let b = [UInt8](d.prefix(8)), text = String(decoding: d.prefix(200), as: UTF8.self)
         if text.hasPrefix("SSH-") { return "ssh" }
@@ -152,6 +159,8 @@ final class StreamLog: @unchecked Sendable {
         }
     }
 
+    var isMySQL: Bool { lock.withLock { e.scheme == "mysql" } }
+
     func note(_ text: String) { lock.withLock { e.note = text } }
 
     func add(fromClient: Bool, _ data: Data) {
@@ -270,6 +279,11 @@ final class Splice: @unchecked Sendable {
                 }
                 if isOver { return await server.interrupt() }
                 noMail()
+                if findsTLS, log.isMySQL, let n = ProtocolGuess.tlsRequestOfMySQL(d) {
+                    log.add(fromClient: true, Data(d.prefix(n)))
+                    try await server.write(Data(d.prefix(n)))
+                    d = Data(d.dropFirst(n))
+                }
                 if findsTLS, ClientHello.looksLikeTLS(d) {
                     d = try await wholeHello(d)
                     if ClientHello(d) != nil {

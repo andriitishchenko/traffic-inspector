@@ -51,7 +51,8 @@ struct TrafficView: View {
             Button("Cancel", role: .cancel) {}
         }
         .alert("Comment", isPresented: Binding(get: { commenting != nil }, set: { if !$0 { commenting = nil } })) {
-            TextField("Comment", text: $comment)
+            // A field that was empty the last time would stay empty without a new identity.
+            TextField("Comment", text: $comment).id(commenting)
             Button("Save") { if let id = commenting { model.attempt { try traffic.annotate(id) { $0.comment = comment.isEmpty ? nil : comment } } } }
             Button("Cancel", role: .cancel) {}
         }
@@ -104,7 +105,7 @@ struct TrafficView: View {
     private var table: some View {
         Table(traffic.visible, selection: $traffic.selection, sortOrder: $traffic.sort) {
             TableColumn("") { StateIcon(exchange: $0) }.width(20)
-            TableColumn("Time", value: \.startedAt) { Text($0.startedAt, format: .dateTime.hour().minute().second()).monospacedDigit() }.width(min: 60, ideal: 68)
+            TableColumn("Time", value: \.startedAt) { Text($0.startedAt, format: .dateTime.hour().minute().second()).monospacedDigit() }.width(min: 60, ideal: 90)
             TableColumn("App", value: \.source.name) { Text($0.source.name) }.width(min: 60, ideal: 100)
             TableColumn("Method", value: \.method) { Text($0.method).fontWeight(.medium) }.width(min: 44, ideal: 60)
             TableColumn("Status", value: \.sortStatus) { e in Text(e.status.map(String.init) ?? (e.isFinished ? "–" : "…")).foregroundStyle(e.isFailure ? .red : .primary).monospacedDigit() }.width(min: 40, ideal: 48)

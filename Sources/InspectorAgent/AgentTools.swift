@@ -254,10 +254,10 @@ public final class AgentTools {
 
     /// The changes send_request and resolve_held share.
     static func edit(_ headers: inout [Header], _ body: inout Data, _ a: JSONValue) throws {
-        if let new = try Self.body(a) { body = new }
+        if let new = try Self.body(a) { if a["body_base64"] == nil { TextDecoding.replace(&body, &headers, with: new) } else { body = new } }
         for (path, v) in (a["set_json"]?.object ?? [:]).sorted(by: { $0.key < $1.key }) {
-            guard let next = JSONPath.set(body, path: path, to: v.text()) else { throw AgentError("The body has no JSON field “\(path)”") }
-            body = next
+            guard let next = JSONPath.set(TextDecoding.utf8(body, headers), path: path, to: v.text()) else { throw AgentError("The body has no JSON field “\(path)”") }
+            TextDecoding.replace(&body, &headers, with: next)
         }
         for name in a["remove_headers"]?.array ?? [] { headers.remove(name.string ?? "") }
         for (name, v) in (a["set_headers"]?.object ?? [:]).sorted(by: { $0.key < $1.key }) { headers.set(name, v.string ?? v.text()) }
@@ -270,7 +270,7 @@ public final class AgentTools {
     }
 
     static func setURL(_ text: String, _ r: inout EditableRequest) throws {
-        guard let u = URLComponents(string: text), let scheme = u.scheme?.lowercased(), ["http", "https"].contains(scheme), let shown = u.host, !shown.isEmpty else {
+        guard let u = URLComponents(string: text), let scheme = u.scheme?.lowercased(), ["http", "https"].contains(scheme), let shown = u.host.map(EditableRequest.asciiHost), !shown.isEmpty else {
             throw AgentError("Not a full http or https URL: \(text)")
         }
         // An IPv6 address has brackets in a URL and in the Host header only.

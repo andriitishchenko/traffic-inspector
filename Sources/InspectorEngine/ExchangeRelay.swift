@@ -129,6 +129,8 @@ struct ConnectionContext: Sendable {
     var address: String?
     /// A client of the proxy asked for `host`, and then for `name` in TLS: it knows better than a lookup where that server is.
     var asked: (name: String, host: String)?
+    /// The way to the server when it leads through a proxy of the app.
+    var through: (@Sendable () async throws -> ByteStream)?
     /// The client would itself take a server with TLS older than 1.2.
     var takesOldTLS = false
 }
@@ -142,6 +144,8 @@ final class ServerPool: @unchecked Sendable {
     private var shared: [String: HTTP2Connection] = [:]
     /// Replaced by newer ones, but perhaps still in use.
     private var retired: [HTTP2Connection] = []
+    /// Connections under way. Who comes meanwhile waits for the same one: HTTP/2 serves all, and one after a farewell is not to become as many as there are requests.
+    private var dialing: [String: Task<(ByteStream, HTTP2Connection?), Error>] = [:]
     private var closed = false
 
     /// `forUpgrade` offers the server HTTP/1.1 only: a WebSocket cannot begin on HTTP/2 connections like ours.
@@ -180,16 +184,37 @@ final class ServerPool: @unchecked Sendable {
             if !upgrades, let c = lock.withLock({ shared[key] }), c.isOpen, let e = try? await c.exchange() { return e }
             while let server = lock.withLock({ idle[key]?.popLast() }) { if await server.wake() { return server } }
         }
-        let (stream, negotiated) = try await (upgrades ? dialForUpgrade : dial)(scheme, host, port, chosen)
-        if negotiated == "h2" {
-            let c = try await HTTP2Connection.start(on: stream)
-            lock.withLock {
-                retired.removeAll { !$0.stream.channel.isActive }
-                if let old = shared.updateValue(c, forKey: key) { retired.append(old) }
+        guard scheme == "https", !upgrades else { return http1(try await (upgrades ? dialForUpgrade : dial)(scheme, host, port, chosen).0, key) }
+        let id = key + (chosen ? " chosen" : "")
+        let (task, isOurs) = lock.withLock {
+            if let t = dialing[id] { return (t, false) }
+            let t = Task { [self] in
+                defer { lock.withLock { dialing[id] = nil } }
+                return try await open(key, scheme, host, port, chosen)
             }
-            return try await c.exchange()
+            dialing[id] = t
+            return (t, true)
         }
+        var (stream, c) = try await task.value
+        // HTTP/1.1 serves only the one who asked first.
+        if c == nil, !isOurs { (stream, c) = try await open(key, scheme, host, port, chosen) }
+        if let c { return try await c.exchange() }
         return http1(stream, key)
+    }
+
+    private func open(_ key: String, _ scheme: String, _ host: String, _ port: Int, _ chosen: Bool) async throws -> (ByteStream, HTTP2Connection?) {
+        let (stream, negotiated) = try await dial(scheme, host, port, chosen)
+        guard negotiated == "h2" else { return (stream, nil) }
+        let c = try await HTTP2Connection.start(on: stream)
+        let isLate = lock.withLock {
+            guard !closed else { return true }
+            retired.removeAll { !$0.stream.channel.isActive }
+            if let old = shared.updateValue(c, forKey: key) { retired.append(old) }
+            return false
+        }
+        // The client left meanwhile, and nobody would close it any more.
+        if isLate { stream.close(); throw EngineError("the connection was closed") }
+        return (stream, c)
     }
 
     func close() {
@@ -231,6 +256,7 @@ struct HTTPExchangeRelay: Sendable {
         func watch(_ s: ServerExchange) { if lock.withLock({ server = s; return isGone }) { s.cancel() } }
         func gone() { lock.withLock { isGone = true; defer { server = nil }; return server }?.cancel() }
         func end() { lock.withLock { server = nil } }
+        var hasGone: Bool { lock.withLock { isGone } }
     }
 
     /// Answers without a body, whatever their headers say.
@@ -262,7 +288,9 @@ struct HTTPExchangeRelay: Sendable {
         }
 
         // In a gRPC call both sides may talk by turns: its end may wait for the answer.
-        let patient = proto == .http2 && Self.isLive(original.headers) ? PatientBody(body) : nil, body = patient ?? body
+        let patient = proto == .http2 && Self.isLive(original.headers) ? PatientBody(body) : nil
+        // One that may have to be sent once more: see `kept`.
+        let body = patient ?? (proto == .http2 && hasBody ? PatientBody(body) : body)
         do {
             var head = original
             var target = (scheme: scheme, host: host, port: port)
@@ -296,6 +324,8 @@ struct HTTPExchangeRelay: Sendable {
                         if after.body != before.body || !isLive && Self.isLaidBare(after.headers, before.headers, decoded, whole) {
                             head.headers.remove("Content-Encoding")
                             head.headers.remove("Transfer-Encoding")
+                            // As it will be sent, for the record.
+                            head.headers.set("Content-Length", String(after.body.count))
                             outgoing = .whole(after.body)
                             editedRequest = after.body
                         }
@@ -331,9 +361,15 @@ struct HTTPExchangeRelay: Sendable {
             unfinished = server
             watch.watch(server)
             responder.whenGone { watch.gone() }
+            // Of an HTTP/1.1 client, which may give up long before the answer comes.
+            let waits = Guarded(true), endWait = responder.whenLeft({ 0 }) { if waits.value { watch.gone() } }
+            defer { endWait() }
             var sender: Task<Void, Error>?
             var answer: (ResponseHead, BodySource)
-            let relayInterim: @Sendable (ResponseHead) async throws -> Void = { try await responder.interim($0) }
+            let hasSpoken = Guarded(false)
+            let relayInterim: @Sendable (ResponseHead) async throws -> Void = { hasSpoken.value = true; try await responder.interim($0) }
+            /// What was sent of a streamed body, for a server that does not take the request; nil when that is too much to keep.
+            let kept = Guarded<Data?>(nil)
             var attempt = 0
             while true {
                 attempt += 1
@@ -346,6 +382,7 @@ struct HTTPExchangeRelay: Sendable {
                         try await current.send(head, scheme: target.scheme, authority: authority, length: trailers.isEmpty ? data.count : nil, hasBody: !data.isEmpty || !trailers.isEmpty)
                         sender = Task { if !data.isEmpty { try await current.body(data) }; try await current.end(trailers: trailers) }
                     case .streamed(let early):
+                        kept.value = proto == .http2 && current.proto == .http2 && early.count <= Self.mostKept ? early : nil
                         try await current.send(head, scheme: target.scheme, authority: authority, length: length, hasBody: hasBody)
                         sender = Task {
                             if !early.isEmpty { try await current.body(early) }
@@ -354,6 +391,7 @@ struct HTTPExchangeRelay: Sendable {
                                 do { piece = try await body.next() } catch { current.cancel(); throw error }
                                 guard let piece else { break }
                                 requestTap.add(piece)
+                                kept.withLock { k in if let n = k?.count { if n + piece.count <= Self.mostKept { k?.append(piece) } else { k = nil } } }
                                 try await current.body(piece)
                             }
                             try await current.end(trailers: body.trailers)
@@ -364,7 +402,14 @@ struct HTTPExchangeRelay: Sendable {
                     break
                 } catch {
                     current.cancel()
-                    let replayable = if case .whole = outgoing { true } else { !hasBody }
+                    if watch.hasGone { throw EngineError("the client hung up before the answer") }
+                    var replayable = if case .whole = outgoing { true } else { !hasBody }
+                    // It has read nothing of the body. The rest of that is still to come from the client.
+                    if attempt == 1, !replayable, error is HTTP2Refused, !hasSpoken.value, kept.value != nil {
+                        sender?.cancel()
+                        _ = try? await sender?.value
+                        if let again = kept.value { outgoing = .streamed(again); replayable = true }
+                    }
                     let hasDied = (current as? HTTP1Server)?.mayRepeat == true
                     // The body went by. The server may have read it, so only the client can tell whether to send it again.
                     isLeftToClient = attempt == 1 && !replayable && hasDied
@@ -374,6 +419,10 @@ struct HTTPExchangeRelay: Sendable {
                     watch.watch(server)
                 }
             }
+
+            waits.value = false
+            endWait()
+            kept.value = nil
 
             var (response, source) = answer
             e.respondedAt = Date()
@@ -391,6 +440,12 @@ struct HTTPExchangeRelay: Sendable {
                 e.proto = .websocket
                 // Its messages can be watched while it is open.
                 recorder.update(e)
+                return .upgraded(http1, e)
+            }
+            // The app has a proxy of its own.
+            if proto == .http1, HTTP1.opensTunnel(original.method, response.status), let http1 = server as? HTTP1Server, !hasBody || body.ended {
+                try await responder.head(response, length: nil, hasBody: false)
+                e.endedAt = Date()
                 return .upgraded(http1, e)
             }
 
@@ -429,6 +484,7 @@ struct HTTPExchangeRelay: Sendable {
                                 if !source.ended { server.cancel() }
                                 response.headers.remove("Content-Encoding")
                                 response.headers.remove("Transfer-Encoding")
+                                if !Self.isBodyless(original.method, response.status) { response.headers.set("Content-Length", String(after.body.count)) }
                                 early = after.body
                                 editedResponse = after.body
                                 length = after.body.count
@@ -477,7 +533,10 @@ struct HTTPExchangeRelay: Sendable {
             watch.end()
             e.response.trailers = source.trailers
             try await responder.end(trailers: bodyless ? [] : source.trailers)
-            // The server may answer without reading the whole request; the rest is then of no interest to anyone.
+            // The server may answer before it has read the whole request, and still want the rest. Not one that asked first and was not told to go on.
+            if hasBody, !body.ended, source.ended, let sender, original.headers.first("Expect") == nil || hasSpoken.value || requestTap.total > 0 {
+                await Self.end(of: sender) { requestTap.total }
+            }
             if hasBody && !body.ended || !source.ended {
                 sender?.cancel()
                 server.finish(reusable: false)
@@ -502,6 +561,23 @@ struct HTTPExchangeRelay: Sendable {
                                                    body: Data("Traffic Inspector could not get an answer: \(readable(error))\n".utf8)), responder, method: original.method)
             } catch { responder.abort() }
             return .done
+        }
+    }
+
+    /// The most of a streamed body that is kept to send it once more.
+    private static let mostKept = 1 << 20
+
+    /// Waits for `sender` as long as something moves: a client may send no more, and a server read no more.
+    private static func end(of sender: Task<Void, Error>, _ passed: @escaping @Sendable () -> Int) async {
+        await withCheckedContinuation { c in
+            let first = Guarded<CheckedContinuation<Void, Never>?>(c)
+            let done: @Sendable () -> Void = { first.withLock { f in defer { f = nil }; return f }?.resume() }
+            let limit = Task {
+                var seen = -1
+                while passed() != seen { seen = passed(); try await Task.sleep(for: .seconds(5)) }
+                done()
+            }
+            Task { _ = await sender.result; limit.cancel(); done() }
         }
     }
 
@@ -553,13 +629,17 @@ struct HTTPExchangeRelay: Sendable {
         }
     }
 
-    private func deliver(_ r: EditableResponse, _ responder: Responder, method: String) async throws {
-        let bodyless = Self.isBodyless(method, r.status)
+    /// The headers of a whole answer of our own, as they are sent.
+    private static func framed(_ r: EditableResponse, method: String) -> [Header] {
         var headers = r.headers
         for name in ["Content-Encoding", "Content-Length", "Transfer-Encoding"] { headers.remove(name) }
-        if !bodyless || method == "HEAD" { headers.set("Content-Length", String(r.body.count)) }
-        let hasBody = !bodyless && !r.body.isEmpty
-        try await responder.head(ResponseHead(status: r.status, reason: r.reason, headers: headers), length: r.body.count, hasBody: hasBody)
+        if !isBodyless(method, r.status) || method == "HEAD" { headers.set("Content-Length", String(r.body.count)) }
+        return headers
+    }
+
+    private func deliver(_ r: EditableResponse, _ responder: Responder, method: String) async throws {
+        let hasBody = !Self.isBodyless(method, r.status) && !r.body.isEmpty
+        try await responder.head(ResponseHead(status: r.status, reason: r.reason, headers: Self.framed(r, method: method)), length: r.body.count, hasBody: hasBody)
         if hasBody { try await responder.body(r.body) }
         try await responder.end(trailers: [])
     }
@@ -567,8 +647,7 @@ struct HTTPExchangeRelay: Sendable {
         e.respondedAt = Date()
         e.status = r.status
         e.statusText = r.reason.isEmpty ? HTTPStatus.reason(r.status) : r.reason
-        e.response.headers = r.headers
-        e.response.headers.remove("Content-Encoding")
+        e.response.headers = Self.framed(r, method: method)
         tap.add(r.body)
         try await deliver(r, responder, method: method)
     }
@@ -591,18 +670,19 @@ enum WebSocketRelay {
         var e = exchange, changed = 0
         // Others use the same way to begin (`docker exec` does): bytes, which are not taken for frames. One side may finish before the other.
         let name = exchange.response.headers.first("Upgrade") ?? "websocket", isWebSocket = name.lowercased().contains("websocket")
-        await withTaskGroup(of: (rules: [String], changed: Int).self) { group in
+        await withTaskGroup(of: (rules: [String], changed: Int, side: Side, bytes: Int).self) { group in
             for fromClient in [true, false] {
                 group.addTask {
                     let from = fromClient ? client : server.stream, to = fromClient ? server.stream : client
                     let parser = FrameParser(), sorter = MessageSorter(), side = fromClient ? Side.request : .response
-                    var seen = exchange, changed = 0
+                    var seen = exchange, changed = 0, bytes = 0
                     func pass(_ data: Data) async throws {
                         if !isWebSocket { transcript.add(fromClient: fromClient, data) } else { for (kind, payload) in parser.feed(data) { transcript.add(fromClient: fromClient, kind: kind, payload) } }
                         try await to.write(data)
                     }
                     do {
                         while let data = try await from.read() {
+                            bytes += data.count
                             guard isWebSocket else { try await pass(data); continue }
                             for piece in sorter.feed(data, takes: chain.wantsMessages(seen, side)) {
                                 guard case let .message(opcode, payload, raw) = piece else {
@@ -625,15 +705,16 @@ enum WebSocketRelay {
                             }
                         }
                         try await pass(sorter.rest())
-                        if !isWebSocket, fromClient, !to.isTLS { await to.finish(); return ([], 0) }
+                        if !isWebSocket, fromClient, !to.isTLS { await to.finish(); return ([], 0, side, bytes) }
                     } catch {}
                     from.close()
                     to.close()
-                    return (seen.appliedRules, changed)
+                    return (seen.appliedRules, changed, side, bytes)
                 }
             }
             for await way in group {
                 changed += way.changed
+                if way.side == .request { e.request.bodySize = way.bytes } else { e.response.bodySize = way.bytes }
                 e.appliedRules += way.rules.filter { !e.appliedRules.contains($0) }
             }
         }

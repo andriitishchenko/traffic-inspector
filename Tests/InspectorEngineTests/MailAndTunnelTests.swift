@@ -299,6 +299,24 @@ final class MailSessionTests: XCTestCase {
         XCTAssertEqual(all.map { $0.request.bodySize + $0.response.bodySize }, Array(repeating: body.utf8.count, count: 3))
     }
 
+    func testAClientThatLeavesInAMessageOverTheLimit() async throws {
+        limit = 1000
+        try await start(.smtp, greeting: "220 hi\r\n", store: newStore())
+        try await client.write("DATA\r\n")
+        try await expect(server, "DATA\r\n")
+        try await server.write("354 go\r\n")
+        try await expect(client, "354 go\r\n")
+        let start = "Subject: big\r\n\r\n" + String(repeating: "0123456789\r\n", count: 200)
+        try await client.write(start)
+        client.close()
+        try await expect(server, start)
+        // It hears of it, and does not wait for the rest.
+        let end = try await server.read(timeout: .seconds(5))
+        XCTAssertNil(end)
+        let all = try await finished(1)
+        XCTAssertNotNil(all.first?.error)
+    }
+
     func testDATAWithASpaceBehindIt() async throws {
         try await start(.smtp, greeting: "220 hi\r\n")
         try await client.write("DATA \r\n")
@@ -400,6 +418,23 @@ final class MailSessionTests: XCTestCase {
         XCTAssertNil(last)
         server.close()
         guard case .closed = await task.value else { return XCTFail() }
+    }
+
+    /// A MySQL client does not wait between its wish for TLS and the handshake: both may come at once.
+    func testTheHandshakeRightBehindAWishForTLS() async throws {
+        let wish = Data([32, 0, 0, 1, 0x85, 0xAE, 0xFF, 0x19, 0, 0, 0, 1, 0xFF]) + Data(count: 23)
+        let hello = Data([0x16, 3, 1, 0, 47, 1, 0, 0, 43, 3, 3]) + Data(count: 32) + [0, 0, 2, 0x13, 1, 1, 0, 0, 0]
+        for (greeting, isMySQL) in [(Data([74, 0, 0, 0, 10]) + Data("8.0.36".utf8) + Data(count: 67), true), (Data("welcome".utf8), false)] {
+            let task = try await splice()
+            try await server.write(greeting)
+            _ = try await client.read(timeout: .seconds(5))
+            try await client.write(wish + hello)
+            let got = try await server.read(timeout: .seconds(5))
+            XCTAssertEqual(got, isMySQL ? wish : wish + hello)
+            client.close()
+            server.close()
+            if case .tls(let found) = await task.value { XCTAssertTrue(isMySQL); XCTAssertEqual(found, hello) } else { XCTAssertFalse(isMySQL) }
+        }
     }
 
     func testAGreetingLikeThatOfAMailServer() async throws {
@@ -702,6 +737,35 @@ final class TunnelTests: XCTestCase {
         XCTAssertEqual(out.take().filter { $0.be32(24) == ack }.map(\.count), [140])
     }
 
+    /// Its answers take longer than the timer: nothing is lost, so hardly anything may be sent twice.
+    func testADeviceThatIsFarAway() async throws {
+        network.firstWait = 60
+        let size = 150_000, way = 0.12
+        engine.upstream.addresses["203.0.113.9:7000"] = ("127.0.0.1", try await startServer(Data(count: size)))
+        var line: [(at: Date, packet: Data)] = [], early: [UInt32: Int] = [:], next: UInt32?, got = 0, sent = 0
+        let end = Date().addingTimeInterval(20)
+        try await send(tcp(Self.server, 4006, 7000, 1, 0, 2, 65535))
+        while got < size, Date() < end {
+            line += out.take().map { (Date().addingTimeInterval(way), $0) }
+            while let first = line.first, first.at <= Date() {
+                let p = line.removeFirst().packet, number = p.be32(24), count = p.count - 20 - Int(p[32] >> 4) * 4
+                if p[33] & 2 != 0 {
+                    if next == nil { next = number &+ 1; try await send(tcp(Self.server, 4006, 7000, 2, number &+ 1, 0x18, 65535, Data("hi".utf8))) }
+                    continue
+                }
+                guard count > 0, var n = next else { continue }
+                sent += count
+                early[number] = count
+                while let more = early.removeValue(forKey: n) { n = n &+ UInt32(more); got += more }
+                next = n
+                try await send(tcp(Self.server, 4006, 7000, 4, n, 0x10, 65535))
+            }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        XCTAssertEqual(got, size)
+        XCTAssertLessThan(sent, size * 3 / 2)
+    }
+
     /// Restarted, it may use the same port again: our answer lets it reset the old connection and ask again.
     func testADeviceThatForgotAConnectionHearsOfIt() async throws {
         engine.upstream.addresses["203.0.113.9:7000"] = ("127.0.0.1", try await startServer(Data("hi".utf8)))
@@ -747,6 +811,20 @@ final class TunnelTests: XCTestCase {
         try await send(question(10_000, "web.test"))
         let answers = try await packets()
         XCTAssertEqual(answers.first?.be16(20), 53)
+    }
+
+    /// The library closes a socket that could not send once, as while the network is away. The app keeps sending from the same port.
+    func testADatagramFlowOutlivesAnOutage() async throws {
+        let packet = datagram(6004, UInt16(try await startEcho())), network = self.network!
+        try await send(packet)
+        _ = try await packets()
+        func child(_ o: Any, _ name: String) -> Any? { Mirror(reflecting: o).children.first { $0.label == name }?.value }
+        let flows = try XCTUnwrap(child(network, "datagrams")), flow = try XCTUnwrap(Mirror(reflecting: flows).children.first.flatMap { child($0.value, "value") })
+        try await XCTUnwrap(child(flow, "channel") as? Channel).close()
+        try await send(packet)
+        let answers = try await packets()
+        XCTAssertEqual(answers.first?.last, 1)
+        XCTAssertEqual(seen.list.filter { $0.proto == .udp }.count, 1, "one conversation")
     }
 
     /// No socket for lack of files: once there are some again, the same two ports work.

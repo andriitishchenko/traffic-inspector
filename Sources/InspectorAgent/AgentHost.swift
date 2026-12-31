@@ -60,6 +60,8 @@ public protocol AgentHost: AnyObject {
     var extensionState: String { get }
 
     func setCapture(_ on: Bool) async throws
+    /// How often it was asked to end capturing, counted at once.
+    var stops: Int { get }
     /// Puts the profile as it is now in force, and returns when it is.
     func settle() async throws
     /// The window's filter and grouping into the profile, and the other way round.

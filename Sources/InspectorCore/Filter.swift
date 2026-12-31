@@ -432,7 +432,7 @@ public enum JSONPath {
         guard isSettable(path), JSONValue.objects(data) != nil, !data.contains(0), String(data: data, encoding: .utf8) != nil else { return nil }
         // A byte order mark is allowed only at the start of a document.
         var value = Data(text.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}"))).utf8)
-        if JSONValue.objects(value, .fragmentsAllowed) == nil {
+        if JSONValue.objects(value, .fragmentsAllowed) == nil || hasSpareComma(value) {
             guard let quoted = try? JSONSerialization.data(withJSONObject: text, options: [.fragmentsAllowed, .withoutEscapingSlashes]) else { return nil }
             value = quoted
         }
@@ -449,6 +449,25 @@ public enum JSONPath {
             at = e.range.upperBound
         }
         return edits.isEmpty ? nil : out + bytes[at...]
+    }
+
+    /// A comma before the end of a list or an object: Apple's parser lets it pass, others do not.
+    private static func hasSpareComma(_ json: Data) -> Bool {
+        var inText = false, isEscaped = false, afterComma = false
+        for b in json {
+            if inText {
+                if isEscaped { isEscaped = false } else if b == 0x5C { isEscaped = true } else if b == 0x22 { inText = false }
+                continue
+            }
+            switch b {
+            case 0x20, 0x09, 0x0A, 0x0D: continue
+            case 0x5D, 0x7D: if afterComma { return true }
+            case 0x22: inText = true
+            default: break
+            }
+            afterComma = b == 0x2C
+        }
+        return false
     }
 
     /// Indented, with sorted keys. Numbers stay as they are written: read and written again, 59.99 would become 59.990000000000002 and

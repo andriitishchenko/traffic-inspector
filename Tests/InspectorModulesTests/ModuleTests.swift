@@ -78,6 +78,7 @@ final class ModuleTests: XCTestCase {
         close(slave)
         let m = SerialModule()
         try m.open(path, speed: 9600, format: "8N1", byLine: true)
+        XCTAssertEqual(m.started, ["port": path, "speed": "9600", "format": "8N1", "show": "lines"], "an agent may have opened it: the page shows this, not its own choice")
         XCTAssertEqual(write(master, "hello\nrest", 10), 10)
         try await wait { m.log.records.count == 2 }
         XCTAssertEqual(m.log.records.map(\.title), ["hello", "rest"])
@@ -134,6 +135,7 @@ final class ModuleTests: XCTestCase {
         try await second.value
         XCTAssertTrue(m.isRunning, "the end of the first does not end the second")
         XCTAssertEqual(m.log.records.map(\.title), ["2"])
+        XCTAssertEqual(m.started, ["repeat": "30"])
         m.stop()
         XCTAssertFalse(m.isRunning)
     }

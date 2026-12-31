@@ -18,6 +18,14 @@ public struct EditableRequest: Codable, Hashable, Sendable {
     public static func authority(scheme: String, host: String, port: Int) -> String {
         (host.contains(":") ? "[\(host)]" : host) + (port == (scheme == "https" ? 443 : 80) ? "" : ":\(port)")
     }
+
+    /// A name with other letters than ASCII as servers know it: `bücher.example` is `xn--bcher-kva.example`.
+    public static func asciiHost(_ host: String) -> String {
+        guard !host.utf8.allSatisfy({ $0 < 0x80 }) else { return host }
+        var c = URLComponents()
+        c.host = host
+        return c.encodedHost ?? host
+    }
 }
 
 public struct EditableResponse: Codable, Hashable, Sendable {
@@ -176,7 +184,7 @@ public enum RuleEngine {
             case .setMethod(let m): r.method = m
             case let .redirect(written, port):
                 // An IPv6 address may be written as in a URL.
-                let host = written.trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
+                let host = EditableRequest.asciiHost(written.trimmingCharacters(in: CharacterSet(charactersIn: "[] ")))
                 r.host = host
                 if let port { r.port = port }
                 r.headers.set("Host", EditableRequest.authority(scheme: r.scheme, host: host, port: r.port))
@@ -222,18 +230,30 @@ public enum RuleEngine {
     }
 
     private static func common(_ action: RuleAction, _ headers: inout [Header], _ body: inout Data, _ missing: inout [String]) {
+        // In words that nobody here can read there is nothing to find, and changed they would mean nothing.
+        let isReadable = body.isEmpty || ContentCoding.canDecode(headers.first("Content-Encoding"))
         switch action {
+        case .setJSON where !isReadable, .replaceInBody where !isReadable: missing.append("body that can be decoded")
         case let .setHeader(name, value): headers.set(name, value)
         case let .removeHeader(name): headers.remove(name)
-        case let .setJSON(path, value): if let next = JSONPath.set(body, path: path, to: value) { body = next } else { missing.append("JSON field “\(path)”") }
+        case let .setJSON(path, value):
+            if let next = JSONPath.set(TextDecoding.utf8(body, headers), path: path, to: value) { TextDecoding.replace(&body, &headers, with: next) } else { missing.append("JSON field “\(path)”") }
         case let .replaceInBody(find, with, regex):
             guard !find.isEmpty else { return }
+            let old = TextDecoding.utf8(body, headers)
             // Reading the text drops a byte order mark, which has to stay.
-            if let text = String(data: body, encoding: .utf8) { body = (body.starts(with: [0xEF, 0xBB, 0xBF]) ? body.prefix(3) : Data()) + Data(replace(text, find, with, regex).utf8) }
-            else if !regex { body = replaceBytes(body, Data(find.utf8), Data(with.utf8)) }
-        case .setBody(let text): body = Data(text.utf8)
+            if let text = String(data: old, encoding: .utf8) {
+                let new = (old.starts(with: [0xEF, 0xBB, 0xBF]) ? old.prefix(3) : Data()) + Data(replace(text, find, with, regex).utf8)
+                if new != old { TextDecoding.replace(&body, &headers, with: new) }
+            } else if !regex { body = replaceBytes(body, Data(find.utf8), Data(with.utf8)) }
+        case .setBody(let text):
+            TextDecoding.replace(&body, &headers, with: Data(text.utf8))
+            if !isReadable { headers.remove("Content-Encoding") }
         case .setBodyFromFile(let path):
-            if let data = FileManager.default.contents(atPath: (path as NSString).expandingTildeInPath) { body = data } else { missing.append("file “\(path)” to use") }
+            if let data = FileManager.default.contents(atPath: (path as NSString).expandingTildeInPath) {
+                body = data
+                if !isReadable { headers.remove("Content-Encoding") }
+            } else { missing.append("file “\(path)” to use") }
         // Done by the callers. No `default`, so that a new action is not passed over in silence.
         case .setMethod, .redirect, .replaceInURL, .setQuery, .setCookie, .setStatus, .respond, .respondWithFile, .block, .delay: break
         }

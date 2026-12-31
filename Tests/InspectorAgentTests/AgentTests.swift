@@ -369,6 +369,19 @@ final class AgentTests: XCTestCase {
         }
     }
 
+    /// The start of the new way took a stop that came while the old one was ending for an older wish.
+    func testAStopWhileTheWayIsChanged() async throws {
+        try await call("capture", ["action": "start"])
+        let tools = self.tools!
+        let change = Task { @MainActor in await tools.call("capture", ["action": "start", "way": "transparent"], client: "t") }
+        let stop = Task { @MainActor in await tools.call("capture", ["action": "stop"], client: "t") }
+        let (changed, stopped) = await (change.value, stop.value)
+        XCTAssertFalse(changed.isError, changed.text)
+        XCTAssertFalse(stopped.isError, stopped.text)
+        XCTAssertFalse(host.isCapturing)
+        XCTAssertEqual(host.engine?.isRunning, false)
+    }
+
     func testAWayThatDoesNotWorkLeavesTheOldOne() async throws {
         try await call("capture", ["action": "start"])
         _ = await refusal("capture", ["action": "start", "way": "transparent"])
@@ -713,6 +726,36 @@ final class AgentTests: XCTestCase {
         XCTAssertTrue(gone.contains("list_held"))
     }
 
+    func testNullIsAnArgumentLeftOut() async throws {
+        let lossy = try await call("set_network", ["preset": "Very lossy", "loss_percent": .null, "latency_ms": .null])["conditions"]
+        XCTAssertEqual(lossy?["lossPercent"], 30)
+        XCTAssertEqual(lossy?["latencyMS"], 80)
+        let off = try await call("set_network", ["preset": "Off", "offline": .null])["conditions"]
+        XCTAssertEqual(off?["enabled"], false)
+        let all = try await call("resolve_held", ["id": "all", "decision": "go_on", "url": .null])
+        XCTAssertEqual(all, "All went on")
+    }
+
+    func testAHostWithOtherLettersIsSentAsServersKnowIt() throws {
+        var r = EditableRequest(method: "GET", scheme: "https", host: "", port: 443, target: "/", headers: [], body: Data())
+        try AgentTools.setURL("https://bücher.example:8443/ä", &r)
+        XCTAssertEqual([r.host, r.headers.first("Host"), r.target], ["xn--bcher-kva.example", "xn--bcher-kva.example:8443", "/%C3%A4"])
+        try AgentTools.setURL("http://[::1]:80/", &r)
+        XCTAssertEqual([r.host, r.headers.first("Host")], ["::1", "[::1]:80"])
+        try AgentTools.setURL("http://Example.com/", &r)
+        XCTAssertEqual(r.host, "Example.com")
+    }
+
+    func testAChangedBodyFitsItsCharset() throws {
+        var headers = [Header("Content-Type", "application/json; charset=iso-8859-1")], body = Data([0x7B, 0x22, 0x6E, 0x22, 0x3A, 0x22, 0xE9, 0x22, 0x7D])
+        try AgentTools.edit(&headers, &body, ["set_json": ["m": "ü"]])
+        XCTAssertEqual(String(data: body, encoding: .utf8)?.contains("é"), true)
+        XCTAssertEqual(headers.first("Content-Type"), "application/json; charset=utf-8")
+        headers = [Header("Content-Type", "text/plain; charset=iso-8859-1")]
+        try AgentTools.edit(&headers, &body, ["body_base64": "6Q=="])
+        XCTAssertEqual(headers.first("Content-Type"), "text/plain; charset=iso-8859-1", "bytes are sent as they are given")
+    }
+
     func testRulesThatCannotWorkAreRefused() async throws {
         for (side, action) in [("response", ["type": "redirect", "host": "a.com"]), ("request", ["type": "redirect", "host": "a.test:80"]), ("request", ["type": "redirect", "host": "https://a.test/"]), ("request", ["type": "set_status", "status": 500]), ("request", ["type": "fly"]),
                                ("response", ["type": "set_json", "path": "items.**", "value": 1]), ("response", ["type": "set_json", "path": "", "value": 1]),
@@ -945,6 +988,44 @@ final class AgentTests: XCTestCase {
         XCTAssertEqual(method?["error"]?["code"], -32601)
         let broken = await server.answer(Data("{".utf8)).flatMap { try? JSONValue(parsing: $0) }
         XCTAssertEqual(broken?["error"]?["code"], -32700)
+    }
+
+    /// Each call was a task of its own on its way to the tools, and the later one often came first.
+    func testCallsBeginInTheOrderTheyCome() async throws {
+        let server = MCPServer { [tools] tool, arguments, client in await tools!.call(tool, arguments, client: client) }
+        for _ in 0..<20 {
+            let input = Pipe(), output = Pipe()
+            for on in [true, false] {
+                let line: JSONValue = ["jsonrpc": "2.0", "id": .bool(on), "method": "tools/call", "params": ["name": "set_interventions", "arguments": ["on": .bool(on)]]]
+                try input.fileHandleForWriting.write(contentsOf: Data((line.text() + "\n").utf8))
+            }
+            try input.fileHandleForWriting.close()
+            await server.serve(input.fileHandleForReading, output.fileHandleForWriting)
+            XCTAssertFalse(host.interventions)
+        }
+    }
+
+    func testCallsOverTheSocketBeginInOrderAndSideBySide() async throws {
+        let url = Self.home.appendingPathComponent("c-\(UUID().uuidString.prefix(6)).sock"), begun = Guarded<[Int]>([])
+        let listener = try ControlSocket.Listener(at: url) { _, arguments, _ in
+            begun.withLock { $0.append(arguments["n"]?.int ?? -1) }
+            // The first waits for the last, as send_request does for resolve_held.
+            while arguments["n"] == 0, begun.value.count < 30 { try? await Task.sleep(for: .milliseconds(5)) }
+            return ToolResult(text: arguments["n"]?.text() ?? "")
+        }
+        defer { listener.stop() }
+        let start = Date()
+        let answers = try await withCheckedThrowingContinuation { c in
+            Thread.detachNewThread {
+                c.resume(with: Result {
+                    let calls = try (0..<30).map { try ControlSocket.begin(url, tool: "x", arguments: ["n": .int($0)], client: "x") }
+                    return try calls.map { try $0?.finish().text }
+                })
+            }
+        }
+        XCTAssertEqual(begun.value, Array(0..<30))
+        XCTAssertEqual(answers, (0..<30).map { "\($0)" })
+        XCTAssertLessThan(Date().timeIntervalSince(start), 10)
     }
 
     /// A long message comes in parts of 16 KB. Searched from the start with each, 12 MB took 13 seconds, and all other calls waited.

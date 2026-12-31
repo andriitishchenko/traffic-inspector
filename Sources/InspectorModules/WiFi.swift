@@ -13,6 +13,7 @@ public final class WiFiModule: InspectorModule {
     public let log = RecordLog()
     public private(set) var isRunning = false
     public private(set) var status = "Off"
+    public private(set) var started: [String: String] = [:]
     @ObservationIgnored private var work: Task<Void, Never>?
     /// Each start has its number: a search takes seconds, and the module may be stopped and started again meanwhile.
     @ObservationIgnored private var run = 0
@@ -24,8 +25,8 @@ public final class WiFiModule: InspectorModule {
 
     public func start(_ given: [String: String]) async throws {
         guard !isRunning else { throw ModuleError("Already looking") }
-        let pause = Int(try checked(given)["repeat"]!)
-        (isRunning, status) = (true, "Looking…")
+        let o = try checked(given), pause = Int(o["repeat"]!)
+        (isRunning, status, started) = (true, "Looking…", o)
         run += 1
         let mine = run
         do { try await look(mine) } catch {

@@ -221,6 +221,8 @@ public struct CurlExporter: Exporter {
 /// Safe, unique file names for names that came from the network.
 struct UniqueNames {
     private var used: Set<String> = ["manifest.json"]
+    /// The next number of a name, which many files may share.
+    private var numbers: [String: Int] = [:]
     mutating func next(_ raw: String, ext: String? = nil) -> String {
         var name = String((raw as NSString).lastPathComponent.map { "/\\:\0\n\r\r\n".contains($0) ? "_" : $0 })
         while name.hasPrefix(".") { name.removeFirst() }
@@ -234,8 +236,11 @@ struct UniqueNames {
             base = String(base.prefix(120))
             while base.utf16.count > 200 { base.removeLast() }
         }
-        var candidate = base + (tail.isEmpty ? "" : ".\(tail)"), n = 2
+        var candidate = base + (tail.isEmpty ? "" : ".\(tail)")
+        let whole = candidate.lowercased()
+        var n = numbers[whole] ?? 2
         while !used.insert(candidate.lowercased()).inserted { candidate = "\(base) \(n)" + (tail.isEmpty ? "" : ".\(tail)"); n += 1 }
+        numbers[whole] = n
         return candidate
     }
 }
@@ -289,6 +294,8 @@ public enum HARImporter {
         for entry in entries {
             guard let q = entry["request"] as? [String: Any], let r = entry["response"] as? [String: Any],
                   let text = q["url"] as? String, var u = URLComponents(string: text) else { continue }
+            // `data:` and the like, which browsers list too: nothing went over the network.
+            guard u.host?.isEmpty == false else { continue }
             if let scheme = ["ws": "http", "wss": "https"][u.scheme] { u.scheme = scheme }
             var e = Exchange(flowID: UUID(), source: TrafficSource(name: entry["_app"] as? String ?? "Imported"),
                              proto: (q["httpVersion"] as? String ?? "").contains("2") ? .http2 : .http1,

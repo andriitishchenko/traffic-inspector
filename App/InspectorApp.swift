@@ -99,9 +99,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         signal(SIGTERM) { _ in }
         let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         // From the run loop: quitting waits for tasks of the main thread, which cannot run inside a block of its queue.
-        source.setEventHandler { RunLoop.main.perform { MainActor.assumeIsolated { NSApp.terminate(nil) } } }
+        source.setEventHandler {
+            MainActor.assumeIsolated { Self.dismissQuestions() }
+            RunLoop.main.perform { MainActor.assumeIsolated { NSApp.terminate(nil) } }
+        }
         source.resume()
         quitSignal = source
+    }
+    /// macOS ends no app that has a sheet open, and nothing runs in the run loop's usual mode while a panel or an alert waits.
+    @MainActor private static func dismissQuestions() {
+        for w in NSApp.windows { w.attachedSheet?.preventsApplicationTerminationWhenModal = false }
+        guard let modal = NSApp.modalWindow else { return }
+        if let panel = modal as? NSSavePanel { return panel.cancel(nil) }
+        NSApp.stopModal(withCode: .cancel)
+        // It looks whether it was stopped only after an event.
+        if let e = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0) { NSApp.postEvent(e, atStart: true) }
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let model = AppModel.shared

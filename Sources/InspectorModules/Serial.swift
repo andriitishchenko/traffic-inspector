@@ -38,6 +38,7 @@ public final class SerialModule: InspectorModule {
     public let log = RecordLog()
     public private(set) var isRunning = false
     public private(set) var status = "Not open"
+    public private(set) var started: [String: String] = [:]
     @ObservationIgnored private var descriptor: Int32 = -1
     @ObservationIgnored private var source: DispatchSourceRead?
     @ObservationIgnored private var port = ""
@@ -74,6 +75,7 @@ public final class SerialModule: InspectorModule {
             try Self.configure(fd, speed: speed, format: Array(format))
         } catch { close(fd); throw error }
         (descriptor, port, cutter, isRunning, status) = (fd, path, LineCutter(byLine: byLine), true, "\(path), \(speed) \(format)")
+        started = ["port": path, "speed": String(speed), "format": format, "show": byLine ? "lines" : "raw"]
         let s = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
         s.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.readable() } }
         // Only now nobody waits on the number any more, and it may be given to another file.

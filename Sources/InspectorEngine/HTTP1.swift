@@ -74,7 +74,7 @@ enum HTTP1 {
     enum Framing: Equatable { case none, length(Int), chunked, untilClose }
 
     static func framing(_ headers: [Header], response status: Int? = nil, requestMethod: String = "") throws -> Framing {
-        if let status, requestMethod == "HEAD" || status == 204 || status == 304 || status < 200 { return .none }
+        if let status, requestMethod == "HEAD" || status == 204 || status == 304 || status < 200 || opensTunnel(requestMethod, status) { return .none }
         let encodings = headers.all("Transfer-Encoding").joined(separator: ",").lowercased()
         if encodings.contains("chunked") { return .chunked }
         // Nothing says where such a request ends: its body would be taken for the next one.
@@ -87,6 +87,9 @@ enum HTTP1 {
         }
         return status == nil ? .none : .untilClose
     }
+
+    /// What follows such an answer is neither a body nor another answer.
+    static func opensTunnel(_ method: String, _ status: Int) -> Bool { method == "CONNECT" && (200..<300).contains(status) }
 
     /// How a body was compressed for the way, beside being sent in chunks.
     static func codings(_ headers: [Header]) -> [String] {
@@ -203,6 +206,8 @@ final class HTTP1Responder: Responder, @unchecked Sendable {
     private(set) var ended = false
     private(set) var switched = false
     private(set) var reader: Task<Void, Error>?
+    /// The client asked whether to send the body (`Expect`), and has not been told to.
+    private(set) var isAsking: Bool
 
     init(_ stream: ByteStream, request: RequestHead, body: BodySource) {
         self.stream = stream
@@ -210,18 +215,20 @@ final class HTTP1Responder: Responder, @unchecked Sendable {
         requestBody = body
         writer = BodyWriter(stream: stream)
         keepAlive = HTTP1.keepsAlive(request.version, request.headers)
+        isAsking = request.headers.first("Expect") != nil
     }
     func interim(_ head: ResponseHead) async throws {
         guard request.version != "HTTP/1.0" else { return }
+        if head.status == 100 { isAsking = false }
         try await stream.write(HTTP1.serialize("HTTP/1.1 \(head.status) \(head.reason)", head.headers, isLatin1: head.isLatin1))
     }
     func head(_ head: ResponseHead, length: Int?, hasBody: Bool) async throws {
         var headers = head.headers
-        if head.status == 101 { switched = true } else {
+        if head.status == 101 || HTTP1.opensTunnel(request.method, head.status) { switched = true } else {
             headers.remove("Connection")
             headers.remove("Keep-Alive")
             // Whether the body still comes, nobody knows: the connection ends here, and the client must hear it.
-            if !requestBody.ended, request.headers.first("Expect") != nil { keepAlive = false }
+            if !requestBody.ended, isAsking { keepAlive = false }
             if request.method != "HEAD", head.status != 304, head.status != 204 {
                 if length == nil, hasBody, request.version == "HTTP/1.0" {
                     headers.remove("Transfer-Encoding")
@@ -306,7 +313,8 @@ final class HTTP1Server: ServerExchange, @unchecked Sendable {
         var headers = head.headers
         if headers.first("Host") == nil { headers.insert(Header("Host", authority), at: 0) }
         headers.remove("Proxy-Connection")
-        headers.remove("Proxy-Authorization")
+        // The proxy that is asked for a tunnel here is the app's own.
+        if method != "CONNECT" { headers.remove("Proxy-Authorization") }
         // Only between the client and us: a body compressed for the way would go on without the header that says so.
         if let te = headers.first("TE") { if te.lowercased().contains("trailers") { headers.set("TE", "trailers") } else { headers.remove("TE") } }
         writer.chunked = BodyWriter.frame(&headers, length: hasBody ? length : 0, hasBody: hasBody,
@@ -355,7 +363,7 @@ struct HTTP1ClientSession {
     /// The page that helps to set up a device: many clients ask for it on the connection they have to the proxy already.
     var setup: ((_ target: String) -> Data)?
 
-    /// Returns when the connection is done. `upgrade` takes it over after 101.
+    /// Returns when the connection is done. `upgrade` takes it over after 101, or when a proxy of the app has opened a tunnel.
     func run(relay captured: HTTPExchangeRelay, upgrade: (ByteStream, HTTP1Server, Exchange, Recorder, InterceptorChain) async throws -> Void) async throws {
         let reader = StreamReader(stream)
         while true {
@@ -381,14 +389,14 @@ struct HTTP1ClientSession {
                 await stream.unread(reader.takeBuffered())
                 return try await upgrade(stream, server, exchange, relay.recorder, relay.chain)
             }
-            if responder.ended, !body.ended, head.headers.first("Expect") == nil { await Self.readRest(body, after: responder.reader, of: stream) }
+            if responder.ended, !body.ended, !responder.isAsking { await Self.readRest(body, after: responder.reader, of: stream) }
             // An unread rest of the request body would be taken for the next request.
             guard responder.ended, responder.keepAlive, body.ended else { return }
         }
     }
 
     /// Answered before the client had sent everything. Closed now, it would get a reset in place of the answer; so it may finish, within limits.
-    /// One that asked first (`Expect`) may send nothing more, and is not waited for.
+    /// One that asked first (`Expect`) and got its answer instead may send nothing more, and is not waited for.
     private static func readRest(_ body: HTTP1Body, after reader: Task<Void, Error>?, of stream: ByteStream) async {
         let limit = Task { try await Task.sleep(for: .seconds(10)); stream.close() }
         defer { limit.cancel() }

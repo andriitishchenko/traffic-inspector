@@ -58,6 +58,19 @@ class HTTP(BaseHTTPRequestHandler):
         self.answer(json.dumps({"method": self.command, "path": self.path, "headers": dict(self.headers), "body": body.decode("latin1"),
                                 "size": len(body)}).encode())
 
+    def do_CONNECT(self):
+        """A proxy: every name leads to this Mac."""
+        self.close_connection = True
+        there = socket.create_connection(("127.0.0.1", int(self.path.split(":")[1])))
+        self.wfile.write(b"HTTP/1.1 200 Yes\r\n\r\n")
+        def back():
+            try:
+                while d := there.recv(65536): self.wfile.write(d)
+            except OSError: pass
+        threading.Thread(target=back, daemon=True).start()
+        while d := self.rfile.read1(65536): there.sendall(d)
+        there.close()
+
     do_GET = do_POST = do_PUT = do_HEAD = do_DELETE = do_PATCH = do
 
     def websocket(self):

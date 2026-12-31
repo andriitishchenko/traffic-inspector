@@ -421,11 +421,16 @@ private struct PausedEditor: View {
                 Spacer()
                 Button("Cancel") { dismiss() }
                 Button("Go On Unchanged") { decide(.resume(nil, nil)) }.disabled(!stillThere)
-                Button("Go On with Changes") { decide(message.message != nil ? .message(text) : message.request == nil ? .resume(nil, response) : answers ? .respond(response) : .resume(request, nil)) }.keyboardShortcut(.defaultAction).disabled(!stillThere || !isSendable)
+                Button("Go On with Changes") { decide(message.message != nil ? .message(text) : message.request == nil ? .resume(nil, response) : answers ? .respond(response) : .resume(changed, nil)) }.keyboardShortcut(.defaultAction).disabled(!stillThere || !isSendable)
             }
         }.padding().frame(minWidth: 720, minHeight: 600)
         .onAppear { model.engine?.breakpoints.keep(message.id) }
         .onDisappear { model.engine?.breakpoints.giveTime(message.id) }
+    }
+    private var changed: EditableRequest {
+        var r = request
+        r.host = EditableRequest.asciiHost(r.host)
+        return r
     }
     private func decide(_ d: InspectorEngine.PauseDecision) { model.engine?.breakpoints.decide(message.id, d); dismiss() }
 }
@@ -465,7 +470,12 @@ struct ComposeView: View {
                 Text("Goes through the rules and breakpoints like any other. The result appears in the current session as “Traffic Inspector”.").font(.callout).foregroundStyle(.secondary)
                 Spacer()
                 if sending { ProgressView().controlSize(.small) }
-                Button("Send") { sending = true; Task { await model.engine?.send(model.draft); sending = false } }.keyboardShortcut(.defaultAction).disabled(sending || model.draft.host.isEmpty || model.engine == nil)
+                Button("Send") { sending = true; Task {
+                    var r = model.draft
+                    r.host = EditableRequest.asciiHost(r.host)
+                    await model.engine?.send(r)
+                    sending = false
+                } }.keyboardShortcut(.defaultAction).disabled(sending || model.draft.host.isEmpty || model.engine == nil)
             }
         }.padding()
     }

@@ -277,7 +277,7 @@ struct DevicesView: View {
                     Toggle("WireGuard server", isOn: $model.profile.ingress.wireGuardEnabled)
                     Text("Needs the WireGuard app on the device, which scans the code. One device at a time.").font(.callout).foregroundStyle(.secondary)
                     if model.profile.ingress.wireGuardEnabled {
-                        TextField("UDP port", value: $model.profile.ingress.wireGuardPort, format: .number.grouping(.never))
+                        PortField(title: "UDP port", port: $model.profile.ingress.wireGuardPort)
                         if model.isCapturing, let c = model.engine?.wireGuardConfiguration(address: address) {
                             HStack(alignment: .top) {
                                 QRCode(text: c).frame(width: 200, height: 200)
@@ -312,7 +312,7 @@ struct DevicesView: View {
                 Text("A port on this Mac that stands for a server: point the program at 127.0.0.1 and this port instead of the server.").font(.callout).foregroundStyle(.secondary)
                 ForEach($model.profile.ingress.reversePorts) { $r in
                     HStack {
-                        TextField("local port", value: $r.localPort, format: .number.grouping(.never)).labelsHidden().frame(width: 80)
+                        PortField(title: "local port", port: localPort(r)).labelsHidden().frame(width: 80)
                         Text("→")
                         TextField("host", text: $r.host).labelsHidden()
                         TextField("port", value: $r.port, format: .number.grouping(.never)).labelsHidden().frame(width: 80)
@@ -324,6 +324,12 @@ struct DevicesView: View {
             if let output { Section("Result") { Text(output).font(.system(.callout, design: .monospaced)).textSelection(.enabled) } }
         }
         .onAppear { addresses = Engine.localAddresses(); address = addresses.first ?? "127.0.0.1"; model.wifi.refresh() }
+    }
+
+    /// By its ID: a field may still commit what was typed when its row has just been removed.
+    private func localPort(_ r: ReversePort) -> Binding<Int> {
+        Binding(get: { model.profile.ingress.reversePorts.first { $0.id == r.id }?.localPort ?? r.localPort },
+                set: { new in if let i = model.profile.ingress.reversePorts.firstIndex(where: { $0.id == r.id }) { model.profile.ingress.reversePorts[i].localPort = new } })
     }
 
     private func run(_ command: @escaping @Sendable () throws -> String) {
@@ -370,7 +376,7 @@ private struct VPNSection: View {
                     }
                 }
                 HStack {
-                    TextField("Name of a new device, for example iPhone", text: $name).labelsHidden().textFieldStyle(.roundedBorder).onSubmit(add)
+                    TextField("Name of a new device", text: $name, prompt: Text("Name of a new device, for example iPhone")).labelsHidden().textFieldStyle(.roundedBorder).onSubmit(add)
                     Button("Add Device", action: add).disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
@@ -463,7 +469,7 @@ struct SettingsView: View {
             Section { TextField("Profile name", text: $model.profile.name) }
             Section("App") { Toggle("Start capturing when the app opens (for all profiles)", isOn: $model.startsAtLaunch) }
             Section("Proxy") {
-                TextField("Port (HTTP and SOCKS5)", value: $model.profile.ingress.proxyPort, format: .number.grouping(.never))
+                PortField(title: "Port (HTTP and SOCKS5)", port: $model.profile.ingress.proxyPort)
                 Toggle("HTTP/2", isOn: $model.profile.tls.http2)
                 Toggle("Refuse QUIC (HTTP/3) of captured apps, so that they use HTTP/2", isOn: $model.profile.tls.blockQUIC)
                 Toggle("Record DNS and other UDP of apps on this Mac (experimental)", isOn: $model.profile.tls.recordsUDP)

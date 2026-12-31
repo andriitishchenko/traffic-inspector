@@ -3,7 +3,7 @@ import Foundation
 import InspectorCore
 
 /// How the command-line tool reaches the running app: a socket file that only this user can open. One call per connection:
-/// a JSON object in, a JSON object out. What agents may do is decided in the app, at every call.
+/// a JSON object in, a JSON object out, and before it a space as soon as the call has begun. What agents may do is decided in the app, at every call.
 public enum ControlSocket {
     private static let limit = 128 * 1024 * 1024
 
@@ -50,10 +50,13 @@ public enum ControlSocket {
         }
     }
     private static func writeAll(_ fd: Int32, _ data: Data) -> Bool {
-        (data + [0]).withUnsafeBytes { raw in
+        write(fd, data + [0])
+    }
+    private static func write(_ fd: Int32, _ data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
             var sent = 0
             while sent < raw.count {
-                let n = write(fd, raw.baseAddress! + sent, raw.count - sent)
+                let n = Darwin.write(fd, raw.baseAddress! + sent, raw.count - sent)
                 if n < 0 { if errno == EINTR { continue }; return false }
                 sent += n
             }
@@ -98,7 +101,11 @@ public enum ControlSocket {
                     DispatchQueue.global().async {
                         guard ControlSocket.prepare(c, timeout: 10), let data = ControlSocket.readAll(c), let q = try? JSONValue(parsing: data), let tool = q["tool"]?.string else { close(c); slots.signal(); return }
                         Task {
-                            let r = await call(tool, q["arguments"] ?? [:], q["client"]?.string ?? "Command line")
+                            let work = Task { @MainActor in await call(tool, q["arguments"] ?? [:], q["client"]?.string ?? "Command line") }
+                            // Its turn comes after that of the call, which has begun then. A reader of JSON passes over the space.
+                            await Task { @MainActor in }.value
+                            _ = ControlSocket.write(c, Data([0x20]))
+                            let r = await work.value
                             _ = ControlSocket.writeAll(c, Data(JSONValue.object(["text": .string(r.text), "error": .bool(r.isError)]).text().utf8))
                             close(c)
                             slots.signal()
@@ -121,13 +128,35 @@ public enum ControlSocket {
 
     /// Nil when nobody listens there.
     public static func call(_ url: URL, tool: String, arguments: JSONValue, client: String) throws -> ToolResult? {
+        try begin(url, tool: tool, arguments: arguments, client: client)?.finish()
+    }
+
+    /// Nil when nobody listens there. Returns when the app has begun with the call, so that the next one comes after it.
+    public static func begin(_ url: URL, tool: String, arguments: JSONValue, client: String) throws -> Pending? {
         let a = try address(url), fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw AgentError("No socket: \(String(cString: strerror(errno)))") }
-        defer { close(fd) }
+        let pending = Pending(fd)
         _ = prepare(fd, timeout: 180)
         guard with(a, { connect(fd, $0, $1) }) == 0, isOurUser(fd) else { return nil }
-        guard writeAll(fd, Data(JSONValue.object(["tool": .string(tool), "arguments": arguments, "client": .string(client)]).text().utf8)), shutdown(fd, SHUT_WR) == 0,
-              let data = readAll(fd), let r = try? JSONValue(parsing: data), let text = r["text"]?.string else { throw AgentError("Traffic Inspector did not answer; it may have quit") }
-        return ToolResult(text: text, isError: r["error"]?.bool ?? false)
+        guard writeAll(fd, Data(JSONValue.object(["tool": .string(tool), "arguments": arguments, "client": .string(client)]).text().utf8)), shutdown(fd, SHUT_WR) == 0 else { throw Pending.noAnswer }
+        // No longer than this: an app of an older version says nothing before its answer.
+        var p = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        _ = poll(&p, 1, 1000)
+        return pending
+    }
+
+    /// A call the app is working on.
+    public final class Pending: Sendable {
+        fileprivate static let noAnswer = AgentError("Traffic Inspector did not answer; it may have quit")
+        private let fd: Int32
+        fileprivate init(_ fd: Int32) { self.fd = fd }
+        deinit { close(fd) }
+
+        public func finish() throws -> ToolResult {
+            // Its end closes the connection.
+            defer { withExtendedLifetime(self) {} }
+            guard let data = readAll(fd), let r = try? JSONValue(parsing: data), let text = r["text"]?.string else { throw Self.noAnswer }
+            return ToolResult(text: text, isError: r["error"]?.bool ?? false)
+        }
     }
 }

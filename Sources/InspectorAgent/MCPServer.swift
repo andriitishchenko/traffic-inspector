@@ -3,7 +3,8 @@ import InspectorCore
 
 /// The Model Context Protocol, over any channel that carries one JSON message per line. The tools run elsewhere: `call`.
 public final class MCPServer: Sendable {
-    public typealias Caller = @Sendable (_ tool: String, _ arguments: JSONValue, _ client: String) async -> ToolResult
+    /// On the main actor, where the tools are: calls begin there in the order they came.
+    public typealias Caller = @MainActor @Sendable (_ tool: String, _ arguments: JSONValue, _ client: String) async -> ToolResult
     private static let versions = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
     private let call: Caller
     private let client = Guarded("MCP client")
@@ -11,7 +12,7 @@ public final class MCPServer: Sendable {
     public init(call: @escaping Caller) { self.call = call }
 
     /// The answer to one message; nil when there is none to give.
-    public func answer(_ line: Data) async -> Data? {
+    @MainActor public func answer(_ line: Data) async -> Data? {
         guard let message = try? JSONValue(parsing: line) else { return Self.failure(.null, -32700, "Not JSON, or nested too deeply") }
         // Several at once, as version 2025-03-26 allows.
         if let batch = message.array, !batch.isEmpty {
@@ -22,7 +23,7 @@ public final class MCPServer: Sendable {
         return await answer(message)
     }
 
-    private func answer(_ message: JSONValue) async -> Data? {
+    @MainActor private func answer(_ message: JSONValue) async -> Data? {
         guard let method = message["method"]?.string else {
             // Answers to requests we never make, or nonsense.
             return message.object?["result"] != nil || message.object?["error"] != nil ? nil : Self.failure(message["id"] ?? .null, -32600, "Not a request")
@@ -63,12 +64,14 @@ public final class MCPServer: Sendable {
         Data(JSONValue.object(["jsonrpc": "2.0", "id": id, "error": ["code": .int(code), "message": .string(message)]]).text().utf8)
     }
 
-    /// Serves standard input and output until the input ends. Messages are answered side by side: a call that waits does not hold up the others.
-    public func serveStandardIO() async {
-        let output = Output()
+    /// Serves standard input and output until the input ends. Messages begin in the order they come and are answered side by side: a call that waits does not hold up the others.
+    public func serveStandardIO() async { await serve(.standardInput, .standardOutput) }
+    func serve(_ input: FileHandle, _ out: FileHandle) async {
+        let output = Output(out)
         await withTaskGroup(of: Void.self) { group in
-            for await line in Self.lines(FileHandle.standardInput) where !line.isEmpty {
-                group.addTask { if let a = await self.answer(line) { output.write(a) } }
+            for await line in Self.lines(input) where !line.isEmpty {
+                let answering = Task { @MainActor in if let a = await self.answer(line) { output.write(a) } }
+                group.addTask { await answering.value }
             }
             // Whoever started us is gone, or has said all it had to say: calls under way still get their answer.
             await group.waitForAll()
@@ -76,8 +79,9 @@ public final class MCPServer: Sendable {
     }
 
     private final class Output: @unchecked Sendable {
-        private let lock = NSLock()
-        func write(_ d: Data) { lock.withLock { try? FileHandle.standardOutput.write(contentsOf: d + [0x0A]) } }
+        private let lock = NSLock(), handle: FileHandle
+        init(_ handle: FileHandle) { self.handle = handle }
+        func write(_ d: Data) { lock.withLock { try? handle.write(contentsOf: d + [0x0A]) } }
     }
 
     static func lines(_ handle: FileHandle) -> AsyncStream<Data> {

@@ -161,7 +161,7 @@ final class TunnelNetwork: @unchecked Sendable {
         return ~UInt16(sum)
     }
 
-    /// Milliseconds until something unconfirmed is sent again, longer each time. Tests do not want to wait that long.
+    /// Milliseconds until something unconfirmed is sent again, longer each time, and longer for a device that is far away. Tests do not want to wait that long.
     var firstWait: Int64 = 300
     /// How long a device may keep a connection that is over for the engine.
     var lastWait: TimeAmount = .seconds(30)
@@ -391,7 +391,7 @@ private final class DatagramFlow: ChannelInboundHandler, @unchecked Sendable {
     typealias InboundIn = AddressedEnvelope<ByteBuffer>
     private let destination: SocketAddress
     private let onData: (Data) -> Void, onClose: () -> Void
-    private var channel: Channel?, waiting: [Data] = [], idle: Scheduled<Void>?, closed = false
+    private var channel: Channel?, waiting: [Data] = [], idle: Scheduled<Void>?, closed = false, isOpening = false
     private let loop: EventLoop, idleSeconds: Int64
     private var sent = 0, received = 0
     /// Nil when it is not to be recorded.
@@ -404,19 +404,26 @@ private final class DatagramFlow: ChannelInboundHandler, @unchecked Sendable {
         self.destination = destination
         self.onData = onData
         self.onClose = onClose
+        open()
+        touch()
+    }
+    private func open() {
+        isOpening = true
         // What does not fit is cut off in silence, and a datagram may be this long.
-        DatagramBootstrap(group: group).channelOption(.recvAllocator, value: FixedSizeRecvByteBufferAllocator(capacity: 65_536)).channelInitializer { $0.pipeline.addHandler(self) }
-            .bind(host: destination.protocol == .inet6 ? "::" : "0.0.0.0", port: 0).whenComplete { result in
+        DatagramBootstrap(group: loop).channelOption(.recvAllocator, value: FixedSizeRecvByteBufferAllocator(capacity: 65_536)).channelInitializer { $0.pipeline.addHandler(self) }
+            .bind(host: destination.protocol == .inet6 ? "::" : "0.0.0.0", port: 0).whenComplete { [loop] result in
+                self.isOpening = false
                 // Later: without a free file this comes at once, when nobody holds the flow yet, and it would stay for good.
-                guard case .success(let c) = result else { return group.execute { self.close() } }
+                guard case .success(let c) = result else { return loop.execute { self.close() } }
                 // Closed before there was a channel to close.
                 guard !self.closed else { return c.close(promise: nil) }
                 self.channel = c
                 self.waiting.forEach(self.write)
                 self.waiting = []
             }
-        touch()
     }
+    /// One datagram that cannot leave, as when the network is away for a moment, makes the library close the socket: the next one gets another.
+    func channelInactive(context: ChannelHandlerContext) { channel = nil }
     private(set) var used = NIODeadline.now()
     private func touch() {
         used = .now()
@@ -426,7 +433,9 @@ private final class DatagramFlow: ChannelInboundHandler, @unchecked Sendable {
     func send(_ d: Data) {
         touch()
         sent += 1
-        if channel == nil { if waiting.count < 32 { waiting.append(d) } } else { write(d) }
+        guard channel == nil else { return write(d) }
+        if waiting.count < 32 { waiting.append(d) }
+        if !isOpening { open() }
     }
     private func write(_ d: Data) { channel?.writeAndFlush(AddressedEnvelope(remoteAddress: destination, data: ByteBuffer(bytes: d)), promise: nil) }
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
@@ -469,6 +478,11 @@ private final class TunnelTCP: ChannelInboundHandler, @unchecked Sendable {
     private var established = false, noMore = false, finSent = false, ended = false
     /// `silent`: how often the timer ran out since the device last answered.
     private var timer: Scheduled<Void>?, retries = 0, silent = 0
+    /// How long the device takes to answer, in milliseconds: on average, and how much that varies (RFC 6298). `timed`: what is being measured.
+    private var smoothed = 0.0, varies: Double?, timed: (end: UInt32, at: NIODeadline)?
+    private var quickest = 0.0
+    /// The timer ran out for what was sent at `doubted`. Was its answer on the way, the timer waits `atLeast` until the next measurement.
+    private var doubted: NIODeadline?, atLeast = 0.0, resent: NIODeadline?
     private var channel: Channel?, reading = true
     private var engineEnd: ByteStream?
 
@@ -509,6 +523,7 @@ private final class TunnelTCP: ChannelInboundHandler, @unchecked Sendable {
                 guard case .success(let c) = result, !self.ended else { if case .success(let c) = result { c.close(promise: nil) }; return self.abort() }
                 self.channel = c
                 self.sendSYN()
+                self.timed = (self.una &+ 1, .now())
             }
         let box = StreamBox()
         ClientBootstrap(group: loop).channelOption(.allowRemoteHalfClosure, value: true).channelOption(.autoRead, value: false)
@@ -550,6 +565,7 @@ private final class TunnelTCP: ChannelInboundHandler, @unchecked Sendable {
     }
 
     private func sendSYN() {
+        timed = nil
         var options = Data([2, 4])
         options.add16(UInt16(TunnelNetwork.mtu - 20 - TunnelNetwork.headerSize(target)))
         if ownShift > 0 { options += [1, 3, 3, ownShift] }
@@ -567,6 +583,7 @@ private final class TunnelTCP: ChannelInboundHandler, @unchecked Sendable {
             let n = min(mss, unacked.count - flight, allowed - flight), from = unacked.startIndex + flight
             segment(0x18, sequence: una &+ UInt32(flight), Data(unacked[from..<(from + n)]))
             flight += n
+            if timed == nil { timed = (una &+ UInt32(flight), .now()) }
             if timer == nil { arm() }
         }
         if noMore, !finSent, flight == unacked.count {
@@ -581,11 +598,34 @@ private final class TunnelTCP: ChannelInboundHandler, @unchecked Sendable {
 
     private func arm() {
         timer?.cancel()
-        timer = loop.scheduleTask(in: .milliseconds(min(server.firstWait * 33, server.firstWait << min(retries, 6)))) { self.timeout() }
+        let first = max(server.firstWait, Int64(max(smoothed + 4 * (varies ?? 0), atLeast)))
+        timer = loop.scheduleTask(in: .milliseconds(min(server.firstWait * 33, first << min(retries, 6)))) { self.timeout() }
+    }
+
+    private static func since(_ t: NIODeadline) -> Double { Double((NIODeadline.now() - t).nanoseconds) / 1_000_000 }
+
+    /// What was sent twice cannot be measured: the answer may be to either.
+    private func measure(_ ack: UInt32) {
+        guard let t = timed, !Self.before(ack, t.end) else {
+            // Nothing is known of this device yet: rather too long than always too early.
+            if varies == nil { tooEarly() }
+            return
+        }
+        let took = Self.since(t.at)
+        (timed, doubted, atLeast) = (nil, nil, 0)
+        quickest = varies == nil ? took : min(quickest, took)
+        if let v = varies { (varies, smoothed) = (v * 0.75 + abs(smoothed - took) / 4, smoothed * 0.875 + took / 8) } else { (varies, smoothed) = (took / 2, took) }
+    }
+    private func tooEarly() {
+        guard let d = doubted else { return }
+        doubted = nil
+        atLeast = min(Self.since(d) * 1.25, Double(server.firstWait * 5))
     }
 
     private func timeout() {
         timer = nil
+        if let t = timed { doubted = t.at }
+        timed = nil
         retries += 1
         silent += 1
         guard silent < 12 else { return abort() }
@@ -600,6 +640,8 @@ private final class TunnelTCP: ChannelInboundHandler, @unchecked Sendable {
     }
 
     private func resendFirst() {
+        timed = nil
+        resent = .now()
         if flight > 0 {
             segment(0x18, sequence: una, Data(unacked.prefix(min(mss, flight))))
         } else if finSent { segment(0x11, sequence: una) }
@@ -629,6 +671,7 @@ private final class TunnelTCP: ChannelInboundHandler, @unchecked Sendable {
         let ack = s.be32(8)
         if !established {
             guard ack == una &+ 1 else { return }
+            measure(ack)
             established = true
             una = ack
             recover = ack
@@ -686,9 +729,14 @@ private final class TunnelTCP: ChannelInboundHandler, @unchecked Sendable {
         una = ack
         if count > bytes { finSent = false; finAcknowledged = true }
         retries = 0
+        measure(ack)
         // Several segments of one flight were lost: the next hole is known now.
         recover = TunnelNetwork.recovery(recover, confirmed: una)
-        if recover != una, flight > 0 { resendFirst() }
+        if recover != una, flight > 0 {
+            // Sooner than any answer ever came: it is to what was sent first, and nothing was lost.
+            if let r = resent, Self.since(r) < quickest / 2 { tooEarly(); recover = una } else { resendFirst() }
+        }
+        if recover == una { doubted = nil }
         duplicates = 0
         congestion = min(4 * 1024 * 1024, congestion + (congestion < threshold ? bytes : max(1, mss * mss / congestion)))
         timer?.cancel()

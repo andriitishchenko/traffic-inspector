@@ -59,22 +59,29 @@ func interrupted() async {
     sources.forEach { $0.cancel() }
 }
 
+/// Where calls to the app begin, one after another: each has a connection of its own, and they would overtake each other.
+let beginnings = DispatchQueue(label: "calls")
+
 /// Calls the app. Opens it when it is not running.
-@Sendable func callApp(_ tool: String, _ arguments: JSONValue, _ client: String) async -> ToolResult {
+@MainActor @Sendable func callApp(_ tool: String, _ arguments: JSONValue, _ client: String) async -> ToolResult {
     // Known here already, and useful before the app is there.
     if tool == "guide" { return ToolResult(text: AgentGuide.text) }
     let socket = InspectorPaths.controlSocket
     return await withCheckedContinuation { c in
-        Thread.detachNewThread {
-            do {
-                if let r = try ControlSocket.call(socket, tool: tool, arguments: arguments, client: client) { return c.resume(returning: r) }
+        beginnings.async {
+            func begin() throws -> ControlSocket.Pending {
+                if let p = try ControlSocket.begin(socket, tool: tool, arguments: arguments, client: client) { return p }
                 try openApp()
                 for _ in 0..<80 {
                     usleep(250_000)
-                    if let r = try ControlSocket.call(socket, tool: tool, arguments: arguments, client: client) { return c.resume(returning: r) }
+                    if let p = try ControlSocket.begin(socket, tool: tool, arguments: arguments, client: client) { return p }
                 }
                 throw AgentError("Traffic Inspector was opened but does not answer. Ask the user to look at it.")
-            } catch { c.resume(returning: ToolResult(text: error.localizedDescription, isError: true)) }
+            }
+            let begun = Result { try begin() }
+            Thread.detachNewThread {
+                do { c.resume(returning: try begun.get().finish()) } catch { c.resume(returning: ToolResult(text: error.localizedDescription, isError: true)) }
+            }
         }
     }
 }
@@ -91,7 +98,7 @@ func interrupted() async {
     let host = try HeadlessHost(profile: try startProfile())
     let policy = AgentPolicy(access: arguments.contains("--read-only") ? .read : .full)
     let tools = AgentTools(host: host) { policy }
-    if policy.access == .read { try await host.setCapture(true) }
+    if policy.access == .read { do { try await host.setCapture(true) } catch { await host.shutdown(); throw error } }
     let server = MCPServer { tool, arguments, client in await tools.call(tool, arguments, client: client) }
     await withTaskGroup(of: Void.self) { group in
         group.addTask { await server.serveStandardIO() }
@@ -109,6 +116,13 @@ func runEngine() async throws {
     let store = try option("--session").map { try SessionStore(url: URL(fileURLWithPath: $0)) } ?? SessionStore.new(profile: profile)
     store.claim()
     engine.recorder.store = store
+    defer {
+        engine.recorder.close()
+        // A file it made itself, with nothing in it.
+        let empty = option("--session") == nil && (try? store.isEmpty) ?? false
+        store.close()
+        if empty { SessionLibrary.delete(store.url) }
+    }
     engine.chain.enabled = arguments.contains("--interventions")
     engine.onError { FileHandle.standardError.write(Data("\($0)\n".utf8)) }
     engine.onExchange { e in
@@ -120,8 +134,6 @@ func runEngine() async throws {
     print("proxy on port \(engine.port); certificate \(engine.authority.info.certificateURL.path); session \(store.url.path)")
     await interrupted()
     await engine.stop()
-    engine.recorder.close()
-    store.close()
 }
 
 do {
