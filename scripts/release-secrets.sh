@@ -1,23 +1,26 @@
 #!/bin/bash
-# Copies the secrets of the release workflow to the clipboard, one after another, to paste them into GitHub.
+# Puts the secrets of the release workflow into the environment "release" of a GitHub repository, through gh:
+# scripts/release-secrets.sh <owner/repository>
 # The folder holds application.key and application.cer, installer.key and installer.cer (Developer ID), and AuthKey_<Key ID>.p8.
 # The .p12 file and its password are made here and kept nowhere else.
-# The folder and the Issuer ID come from .env (see .env.example), or: scripts/release-secrets.sh <folder> <Issuer ID>
+# The folder and the Issuer ID come from .env (see .env.example), or: scripts/release-secrets.sh <owner/repository> <folder> <Issuer ID>
 set -euo pipefail
 umask 077
 fail() { echo "$1" >&2; exit 1; }
 cd "$(dirname "$0")/.."
 if [ -f .env ]; then . ./.env; fi
-folder=${1:-${RELEASE_KEYS:-}} issuer=${2:-${ASC_ISSUER_ID:-}}
-[ -n "$folder" ] && [ -n "$issuer" ] || fail "Fill in .env, or: $0 <folder> <Issuer ID>"
+repo=${1:-} folder=${2:-${RELEASE_KEYS:-}} issuer=${3:-${ASC_ISSUER_ID:-}}
+[[ $repo == */* ]] || fail "Which repository? $0 <owner/repository>"
+[ -n "$folder" ] && [ -n "$issuer" ] || fail "Fill in .env, or: $0 <owner/repository> <folder> <Issuer ID>"
 [[ $issuer =~ ^[0-9a-fA-F-]{36}$ ]] || fail "$issuer is not an Issuer ID: it is above the list of keys in App Store Connect"
 team=$(sed -n 's/^ *DEVELOPMENT_TEAM: *//p' project.yml)
 p8=("$folder"/AuthKey_*.p8)
 [ ${#p8[@]} = 1 ] && [ -f "${p8[0]}" ] || fail "Needed: one AuthKey_<Key ID>.p8 in $folder"
 key=$(basename "${p8[0]}" .p8) key=${key#AuthKey_}
+gh api "repos/$repo/environments/release" --silent || fail "No environment release in $repo"
 
 work=$(mktemp -d) keychain=$work/secrets.keychain-db
-trap 'pbcopy </dev/null; security delete-keychain "$keychain" 2>/dev/null; rm -rf "$work"' EXIT
+trap 'security delete-keychain "$keychain" 2>/dev/null; rm -rf "$work"' EXIT
 password=$(openssl rand -hex 24)
 security create-keychain -p "$password" "$keychain"
 security unlock-keychain -p "$password" "$keychain"
@@ -37,10 +40,11 @@ done
 security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
 security export -k "$keychain" -t identities -f pkcs12 -P "$password" -o "$work/both.p12" >/dev/null 2>&1 || fail "Cannot make the .p12 file"
 
-copied() { read -rp "$1 is in the clipboard. Paste it into GitHub, then press Return. "; }
-base64 -i "$work/both.p12" | pbcopy; copied CERTIFICATES_P12
-printf '%s' "$password" | pbcopy; copied CERTIFICATES_PASSWORD
-pbcopy <"${p8[0]}"; copied ASC_KEY_P8
-printf '%s' "$key" | pbcopy; copied ASC_KEY_ID
-printf '%s' "$issuer" | pbcopy; copied ASC_ISSUER_ID
-echo "Done, and the clipboard is empty. Keep $folder in a safe place, outside of any repository."
+secret() { gh secret set "$1" --repo "$repo" --env release; }
+base64 -i "$work/both.p12" | secret CERTIFICATES_P12
+printf '%s' "$password" | secret CERTIFICATES_PASSWORD
+secret ASC_KEY_P8 <"${p8[0]}"
+printf '%s' "$key" | secret ASC_KEY_ID
+printf '%s' "$issuer" | secret ASC_ISSUER_ID
+gh secret list --repo "$repo" --env release
+echo "Done. Keep $folder in a safe place, outside of any repository."

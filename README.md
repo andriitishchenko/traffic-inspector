@@ -101,7 +101,7 @@ It needs an environment named `release` (Settings → Environments) with these s
 | `ASC_KEY_ID`, `ASC_ISSUER_ID` | The identifiers of that key |
 | `APP_PROFILE`, `EXTENSION_PROFILE` | The Developer ID provisioning profiles of the app and of the system extension, as base64. Xcode makes them on a Mac at the first `make release` and keeps them in `~/Library/Developer/Xcode/UserData/Provisioning Profiles` |
 
-`scripts/release-secrets.sh` makes the values of the certificates and keys, and copies them to the clipboard one after another.
+`scripts/release-secrets.sh <owner/repository>` makes the values of the certificates and keys, and puts them into that environment.
 
 ## Connect an AI agent
 
