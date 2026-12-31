@@ -32,6 +32,39 @@ struct ReplayWindow {
     }
 }
 
+/// Packets that come in pieces, until all of a packet are here.
+struct Fragments {
+    /// Of packets under way, and of pieces in one: the longest there is has some fifty in a tunnel like this.
+    static let most = 16, mostPieces = 128
+    static let patience = TimeAmount.seconds(30)
+
+    private struct Packet {
+        var pieces: [(at: Int, data: Data)] = [], size = 0, whole: Int?
+        let since: NIODeadline
+    }
+    private var packets: [Data: Packet] = [:]
+
+    /// The content of the packet `id`, when this was the last piece missing.
+    mutating func add(_ id: Data, at: Int, isLast: Bool, _ d: Data, now: NIODeadline = .now()) -> Data? {
+        packets = packets.filter { now - $0.value.since < Self.patience }
+        let end = at + d.count
+        guard !d.isEmpty, isLast || d.count % 8 == 0, end <= 0xFFFF else { return nil }
+        var p = packets.removeValue(forKey: id) ?? Packet(since: now)
+        if !p.pieces.contains(where: { $0.at == at && $0.data.count == d.count }) {
+            // Pieces that overlap or lie beyond the end are nobody's honest packet.
+            guard p.pieces.count < Self.mostPieces, !p.pieces.contains(where: { $0.at < end && at < $0.at + $0.data.count }),
+                  isLast ? p.whole == nil && p.pieces.allSatisfy({ $0.at < at }) : end <= p.whole ?? end else { return nil }
+            p.pieces.append((at, d))
+            p.size += d.count
+            if isLast { p.whole = end }
+            if p.size == p.whole { return p.pieces.sorted { $0.at < $1.at }.reduce(into: Data()) { $0 += $1.data } }
+        }
+        if packets.count >= Self.most, let oldest = packets.min(by: { $0.value.since < $1.value.since })?.key { packets[oldest] = nil }
+        packets[id] = p
+        return nil
+    }
+}
+
 /// The network one device sees through a VPN: TCP connections go to the engine as if they had come through the proxy, DNS is answered by
 /// this Mac's resolver, QUIC is refused so that apps use TCP, other UDP is passed on. Everything runs on one event loop.
 /// IP packets in, IP packets out; the VPN protocols only carry them.
@@ -55,6 +88,7 @@ final class TunnelNetwork: @unchecked Sendable {
     private var connections: [Data: TunnelTCP] = [:]
     private var datagrams: [Data: DatagramFlow] = [:]
     private let lookups: LookupLog
+    private var fragments = Fragments()
     /// Names from DNS answers: what the device was looking for when it connects to an address.
     private var names = RecentNames()
     /// Where DNS questions go; tests set their own.
@@ -169,10 +203,18 @@ final class TunnelNetwork: @unchecked Sendable {
     /// One IP packet from the device.
     func receive(_ p: Data) {
         if let first = p.first, first >> 4 == 6 { return receive6(p) }
-        // The tunnel's MTU leaves no reason for fragments.
         guard p.count >= 20, p[0] >> 4 == 4 else { return }
-        let head = Int(p[0] & 15) * 4, total = Int(p.be16(2))
-        guard head >= 20, total >= head + 8, total <= p.count, p.be16(6) & 0x3FFF == 0 else { return }
+        let head = Int(p[0] & 15) * 4, total = Int(p.be16(2)), piece = p.be16(6)
+        guard head >= 20, total > head, total <= p.count else { return }
+        if piece & 0x3FFF != 0 {
+            guard let whole = fragments.add(p[4..<6] + p[9..<10] + p[12..<20], at: Int(piece & 0x1FFF) * 8, isLast: piece & 0x2000 == 0, Data(p[head..<total])),
+                  head + whole.count <= 0xFFFF else { return }
+            var packet = Data(p[0..<head])
+            packet.set16(2, UInt16(head + whole.count))
+            packet.set16(6, 0)
+            return receive(packet + whole)
+        }
+        guard total >= head + 8 else { return }
         let target = Data(p[16..<20]), body = Data(p[head..<total])
         switch p[9] {
         case 6: tcp(target, body)
@@ -193,13 +235,22 @@ final class TunnelNetwork: @unchecked Sendable {
         // Only addresses that lead somewhere: not multicast, not those of the link itself.
         guard total <= p.count, from[0] != 0xFF, from[0..<2] != Data([0xFE, 0x80]), from != Data(count: 16),
               target[0] != 0xFF, target[0..<2] != Data([0xFE, 0x80]) else { return }
-        var kind = p[6], head = 40
+        var kind = p[6], head = 40, named = 6
         // Options before the content.
         while [0, 43, 60].contains(kind) {
             guard head + 8 <= total else { return }
-            (kind, head) = (p[head], head + (Int(p[head + 1]) + 1) * 8)
+            (kind, named, head) = (p[head], head, head + (Int(p[head + 1]) + 1) * 8)
         }
         guard head + 8 <= total else { return }
+        if kind == 44 {
+            let place = p.be16(head + 2)
+            guard let whole = fragments.add(p[head + 4..<head + 8] + p[8..<40], at: Int(place & 0xFFF8), isLast: place & 1 == 0, Data(p[head + 8..<total])),
+                  head - 40 + whole.count <= 0xFFFF else { return }
+            var packet = Data(p[0..<head])
+            packet[named] = p[head]
+            packet.set16(4, UInt16(head - 40 + whole.count))
+            return receive6(packet + whole)
+        }
         device6 = from
         let body = Data(p[head..<total])
         switch kind {
@@ -410,7 +461,8 @@ private final class DatagramFlow: ChannelInboundHandler, @unchecked Sendable {
     private func open() {
         isOpening = true
         // What does not fit is cut off in silence, and a datagram may be this long.
-        DatagramBootstrap(group: loop).channelOption(.recvAllocator, value: FixedSizeRecvByteBufferAllocator(capacity: 65_536)).channelInitializer { $0.pipeline.addHandler(self) }
+        // Without room for it the system refuses to send one over 9 KB.
+        DatagramBootstrap(group: loop).channelOption(.recvAllocator, value: FixedSizeRecvByteBufferAllocator(capacity: 65_536)).channelOption(.socketOption(.so_sndbuf), value: 65_536).channelInitializer { $0.pipeline.addHandler(self) }
             .bind(host: destination.protocol == .inet6 ? "::" : "0.0.0.0", port: 0).whenComplete { [loop] result in
                 self.isOpening = false
                 // Later: without a free file this comes at once, when nobody holds the flow yet, and it would stay for good.

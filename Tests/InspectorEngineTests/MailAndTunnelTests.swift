@@ -971,12 +971,69 @@ final class TunnelTests: XCTestCase {
         func channelRead(context: ChannelHandlerContext, data: NIOAny) { context.writeAndFlush(data, promise: nil) }
     }
     private func startEcho() async throws -> Int {
-        let c = try await DatagramBootstrap(group: group).channelInitializer { $0.pipeline.addHandler(Echo()) }.bind(host: "127.0.0.1", port: 0).get()
+        let c = try await DatagramBootstrap(group: group).channelOption(.recvAllocator, value: FixedSizeRecvByteBufferAllocator(capacity: 65_536)).channelOption(.socketOption(.so_sndbuf), value: 65_536)
+            .channelInitializer { $0.pipeline.addHandler(Echo()) }.bind(host: "127.0.0.1", port: 0).get()
         channels.append(c)
         let port = try XCTUnwrap(c.localAddress?.port)
         engine.upstream.addresses["203.0.113.9:\(port)"] = ("127.0.0.1", port)
         return port
     }
+    /// `body` in pieces of 1200 bytes, over IPv4 or IPv6.
+    private func pieces(_ body: Data, number: UInt8, six: Bool = false) -> [Data] {
+        stride(from: 0, to: body.count, by: 1200).map { at in
+            let part = Data(body.dropFirst(at).prefix(1200)), isLast = at + 1200 >= body.count
+            if six {
+                var h = Data([17, 0])
+                h.add16(UInt16(at) | (isLast ? 0 : 1))
+                return ip6(44, Self.server6, h + [0, 0, 0, number] + part)
+            }
+            var p = ip(17, Self.server, part)
+            p.set16(4, UInt16(number))
+            p.set16(6, UInt16(at / 8) | (isLast ? 0 : 0x2000))
+            return p
+        }
+    }
+
+    func testALargeDatagramOfADeviceReachesTheServer() async throws {
+        let port = UInt16(try await startEcho())
+        engine.upstream.addresses["\(TunnelNetwork.text(Self.server6)):\(port)"] = ("127.0.0.1", Int(port))
+        for (n, (size, six)) in [(1205, false), (20_000, false), (60_000, false), (20_000, true)].enumerated() {
+            let content = Data((0..<size).map { UInt8(truncatingIfNeeded: $0 / 7) })
+            var u = Data()
+            u.add16(6100 + UInt16(n)); u.add16(port); u.add16(UInt16(8 + size)); u.add16(0)
+            // In any order, and one of them twice.
+            let sent = pieces(u + content, number: UInt8(n), six: six)
+            for p in sent.reversed() + sent.prefix(1) { try await send(p) }
+            let head = size < 1240 ? 20 : six ? 48 : 20, most = (TunnelNetwork.mtu - head) / 8 * 8
+            let back = try await packets((8 + size + most - 1) / most).map { Data($0.dropFirst(head)) }
+            XCTAssertEqual(back.reduce(Data(), +).dropFirst(8), content, "\(size) bytes, IPv\(six ? 6 : 4)")
+        }
+        let network = self.network!
+        try await loop.submit { network.close() }.get()
+        let all = try await finished(.udp)
+        XCTAssertEqual(all.map(\.request.bodySize).sorted(), [1205, 20_000, 20_000, 60_000])
+    }
+
+    func testPiecesOfPackets() {
+        var f = Fragments()
+        let id = Data([1]), eight = Data(repeating: 1, count: 8), start = NIODeadline.now()
+        XCTAssertNil(f.add(id, at: 8, isLast: true, Data([2]), now: start))
+        XCTAssertNil(f.add(Data([2]), at: 0, isLast: false, eight, now: start), "of another packet")
+        XCTAssertEqual(f.add(id, at: 0, isLast: false, eight, now: start), eight + [2])
+        // Overlapping, or beyond the end: the packet is given up.
+        XCTAssertNil(f.add(id, at: 0, isLast: false, eight + eight, now: start))
+        XCTAssertNil(f.add(id, at: 8, isLast: true, eight, now: start))
+        XCTAssertNil(f.add(id, at: 16, isLast: true, eight, now: start))
+        // Too late.
+        XCTAssertNil(f.add(Data([3]), at: 0, isLast: false, eight, now: start))
+        XCTAssertNil(f.add(Data([3]), at: 8, isLast: true, eight, now: start + Fragments.patience))
+        // Too many at once: the oldest makes room.
+        f = Fragments()
+        for i in 0...Fragments.most { XCTAssertNil(f.add(Data([UInt8(i)]), at: 0, isLast: false, eight, now: start + .milliseconds(Int64(i)))) }
+        XCTAssertNil(f.add(Data([0]), at: 8, isLast: true, eight, now: start + .seconds(1)))
+        XCTAssertNotNil(f.add(Data([UInt8(Fragments.most)]), at: 8, isLast: true, eight, now: start + .seconds(1)))
+    }
+
     func testDatagramsAreRecorded() async throws {
         let port = UInt16(try await startEcho())
         for n in [1, 2, 4] as [UInt8] {
